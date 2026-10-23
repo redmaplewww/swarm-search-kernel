@@ -1,0 +1,1353 @@
+"""Dynamic swarm search primitives.
+
+This module layers an explicit multi-agent state machine over the original
+frontier/ledger engine.  It deliberately keeps discovery proposals separate
+from committed knowledge: an individual can suggest a new domain or
+obligation, while the shared coordinator requires independent support before
+changing the global search map.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import random
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
+
+from .ledger import SearchLedger
+from .models import (
+    CandidateBatch,
+    DomainComponent,
+    GoalSpec,
+    Observation,
+    Option,
+    OptionStatus,
+)
+from .utils import stable_id
+from .verifier import EvidenceVerifier
+
+
+@dataclass
+class DomainRegion:
+    """A mutable region in the swarm's shared search map."""
+
+    region_id: str
+    label: str
+    parent_id: Optional[str] = None
+    aliases: List[str] = field(default_factory=list)
+    semantic_vector: Dict[str, float] = field(default_factory=dict)
+    neighbors: List[str] = field(default_factory=list)
+    obligations: List[str] = field(default_factory=list)
+    known_boundary: float = 0.0
+    unknown_boundary: float = 1.0
+    confidence: float = 0.0
+    maturity: float = 0.0
+    version: int = 1
+    status: str = "active"
+    visits: int = 0
+
+    def add_neighbor(self, region_id: str) -> None:
+        if region_id and region_id != self.region_id and region_id not in self.neighbors:
+            self.neighbors.append(region_id)
+            self.neighbors.sort()
+
+    def add_alias(self, alias: str) -> None:
+        alias = alias.strip()
+        if alias and alias != self.label and alias not in self.aliases:
+            self.aliases.append(alias)
+            self.aliases.sort()
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "region_id": self.region_id,
+            "label": self.label,
+            "parent_id": self.parent_id,
+            "aliases": list(self.aliases),
+            "semantic_vector": dict(self.semantic_vector),
+            "neighbors": list(self.neighbors),
+            "obligations": list(self.obligations),
+            "known_boundary": self.known_boundary,
+            "unknown_boundary": self.unknown_boundary,
+            "confidence": self.confidence,
+            "maturity": self.maturity,
+            "version": self.version,
+            "status": self.status,
+            "visits": self.visits,
+        }
+
+
+@dataclass
+class SearchCursor:
+    """Provider-specific continuation state for open-world expansion."""
+
+    provider_id: str
+    mode: str = "default"
+    offset: int = 0
+    token: Optional[str] = None
+    query: Optional[str] = None
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.provider_id = str(self.provider_id).strip()
+        self.mode = str(self.mode).strip() or "default"
+        if not self.provider_id:
+            raise ValueError("provider_id is required")
+        if self.offset < 0:
+            raise ValueError("cursor offset must be non-negative")
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "provider_id": self.provider_id,
+            "mode": self.mode,
+            "offset": self.offset,
+            "token": self.token,
+            "query": self.query,
+            "metadata": dict(self.metadata),
+        }
+
+
+@dataclass
+class ExpansionBatch:
+    """Output of one generic search-provider expansion call."""
+
+    options: List[Option] = field(default_factory=list)
+    discoveries: List[Dict[str, Any]] = field(default_factory=list)
+    cursor: Optional[SearchCursor] = None
+    exhausted: bool = False
+    examined: int = 0
+    matched: int = 0
+    filtered: int = 0
+    duplicates: int = 0
+    truncated: bool = False
+    paused: bool = False
+    evidence_refs: List[str] = field(default_factory=list)
+    notes: str = ""
+
+
+@dataclass
+class ExpansionStats:
+    """Observable yield and saturation statistics for one provider/region."""
+
+    attempts: int = 0
+    produced: int = 0
+    examined: int = 0
+    matched: int = 0
+    filtered: int = 0
+    novel: int = 0
+    duplicates: int = 0
+    discoveries: int = 0
+    new_discoveries: int = 0
+    blocked: int = 0
+    errors: int = 0
+    last_error: Optional[str] = None
+    exhausted: bool = False
+    consecutive_zero: int = 0
+    paused: bool = False
+    truncated: bool = False
+    pause_reason: Optional[str] = None
+    last_gain: int = 0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "attempts": self.attempts,
+            "produced": self.produced,
+            "examined": self.examined,
+            "matched": self.matched,
+            "filtered": self.filtered,
+            "novel": self.novel,
+            "duplicates": self.duplicates,
+            "discoveries": self.discoveries,
+            "new_discoveries": self.new_discoveries,
+            "blocked": self.blocked,
+            "errors": self.errors,
+            "last_error": self.last_error,
+            "exhausted": self.exhausted,
+            "consecutive_zero": self.consecutive_zero,
+            "paused": self.paused,
+            "truncated": self.truncated,
+            "pause_reason": self.pause_reason,
+            "last_gain": self.last_gain,
+        }
+
+
+@dataclass
+class AgentState:
+    """State carried by one exploring individual."""
+
+    agent_id: str
+    role: str = "scout"
+    current_region: Optional[str] = None
+    current_node: Optional[str] = None
+    energy: float = 1.0
+    exploration_rate: float = 0.35
+    sensor_radius: int = 1
+    local_memory: List[str] = field(default_factory=list)
+    path_history: List[str] = field(default_factory=list)
+    status: str = "idle"
+    discoveries: int = 0
+
+    def remember(self, item: str, limit: int = 64) -> None:
+        item = str(item).strip()
+        if item:
+            self.local_memory.append(item)
+            del self.local_memory[:-limit]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "agent_id": self.agent_id,
+            "role": self.role,
+            "current_region": self.current_region,
+            "current_node": self.current_node,
+            "energy": self.energy,
+            "exploration_rate": self.exploration_rate,
+            "sensor_radius": self.sensor_radius,
+            "local_memory": list(self.local_memory),
+            "path_history": list(self.path_history),
+            "status": self.status,
+            "discoveries": self.discoveries,
+        }
+
+
+@dataclass
+class DiscoveryProposal:
+    """A local discovery waiting for independent swarm review."""
+
+    proposal_id: str
+    kind: str
+    title: str
+    source_agent: str
+    region_id: Optional[str]
+    payload: Dict[str, Any] = field(default_factory=dict)
+    evidence_refs: List[str] = field(default_factory=list)
+    confidence: float = 0.0
+    supporting_agents: List[str] = field(default_factory=list)
+    reviewed_agents: List[str] = field(default_factory=list)
+    review_evidence_refs: List[str] = field(default_factory=list)
+    challenging_agents: List[str] = field(default_factory=list)
+    review_notes: List[str] = field(default_factory=list)
+    status: str = "proposed"
+    goal_version: int = 1
+    domain_version: int = 1
+
+    @property
+    def support_count(self) -> int:
+        return len(set(self.supporting_agents))
+
+    @property
+    def challenge_count(self) -> int:
+        return len(set(self.challenging_agents))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "proposal_id": self.proposal_id,
+            "kind": self.kind,
+            "title": self.title,
+            "source_agent": self.source_agent,
+            "region_id": self.region_id,
+            "payload": dict(self.payload),
+            "evidence_refs": list(self.evidence_refs),
+            "confidence": self.confidence,
+            "supporting_agents": sorted(set(self.supporting_agents)),
+            "reviewed_agents": sorted(set(self.reviewed_agents)),
+            "review_evidence_refs": sorted(set(self.review_evidence_refs)),
+            "challenging_agents": sorted(set(self.challenging_agents)),
+            "review_notes": list(self.review_notes),
+            "status": self.status,
+            "goal_version": self.goal_version,
+            "domain_version": self.domain_version,
+        }
+
+
+ExpansionProvider = Callable[[DomainRegion, SearchCursor, AgentState, "SwarmCoordinator"], ExpansionBatch]
+ProviderMap = Mapping[str, Sequence[str]]
+
+
+@dataclass
+class SwarmReport:
+    """Serializable result for a multi-agent run."""
+
+    goal_id: str
+    stop_reason: str
+    rounds: int
+    steps: int
+    goal_version: int
+    domain_version: int
+    agents: Dict[str, Dict[str, Any]]
+    proposals: Dict[str, Dict[str, Any]]
+    committed_proposals: List[str]
+    pending_proposals: List[str]
+    discovered_components: List[str]
+    discovered_obligations: List[str]
+    pheromone_nodes: int
+    visited_nodes: int
+    expansion_stats: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "goal_id": self.goal_id,
+            "stop_reason": self.stop_reason,
+            "rounds": self.rounds,
+            "steps": self.steps,
+            "goal_version": self.goal_version,
+            "domain_version": self.domain_version,
+            "agents": self.agents,
+            "proposals": self.proposals,
+            "committed_proposals": list(self.committed_proposals),
+            "pending_proposals": list(self.pending_proposals),
+            "discovered_components": list(self.discovered_components),
+            "discovered_obligations": list(self.discovered_obligations),
+            "pheromone_nodes": self.pheromone_nodes,
+            "visited_nodes": self.visited_nodes,
+            "expansion_stats": self.expansion_stats,
+        }
+
+
+class SwarmCoordinator:
+    """Shared map, local-agent state, pheromone field and proposal consensus."""
+
+    def __init__(
+        self,
+        ledger: SearchLedger,
+        agents: Iterable[AgentState] = (),
+        *,
+        min_support: int = 2,
+        consensus_threshold: float = 0.70,
+        pheromone_decay: float = 0.92,
+        seed: int = 0,
+    ) -> None:
+        if min_support <= 0:
+            raise ValueError("min_support must be positive")
+        if not 0.0 <= consensus_threshold <= 1.0:
+            raise ValueError("consensus_threshold must be in [0, 1]")
+        if not 0.0 < pheromone_decay <= 1.0:
+            raise ValueError("pheromone_decay must be in (0, 1]")
+        self.ledger = ledger
+        self.min_support = min_support
+        self.consensus_threshold = consensus_threshold
+        self.pheromone_decay = pheromone_decay
+        self.rng = random.Random(seed)
+        self.regions: Dict[str, DomainRegion] = {}
+        self.agents: Dict[str, AgentState] = {}
+        self.pheromone: Dict[str, float] = {}
+        self.novelty: Dict[str, float] = {}
+        self.visit_density: Dict[str, int] = {}
+        self.proposals: Dict[str, DiscoveryProposal] = {}
+        self.events: List[Dict[str, Any]] = []
+        self.goal_version = 1
+        self.domain_version = 1
+        self.goal_history: List[Dict[str, Any]] = [
+            {"version": self.goal_version, "goal": self.ledger.goal.to_dict()}
+        ]
+        self.domain_history: List[Dict[str, Any]] = []
+        self.providers: Dict[str, ExpansionProvider] = {}
+        self.region_providers: Dict[str, List[str]] = {}
+        self.provider_cursors: Dict[str, SearchCursor] = {}
+        self.provider_stats: Dict[str, ExpansionStats] = {}
+        self.provider_rotation: Dict[str, int] = {}
+        self.expansion_history: List[Dict[str, Any]] = []
+        self.sync_regions()
+        for agent in agents:
+            self.register_agent(agent)
+
+    def sync_regions(self) -> None:
+        for component in self.ledger.components.values():
+            if component.component_id not in self.regions:
+                self.regions[component.component_id] = DomainRegion(
+                    region_id=component.component_id,
+                    label=component.label,
+                    obligations=list(self.ledger.goal.obligations),
+                    confidence=1.0 if component.component_id == self.ledger.goal.root_component else 0.0,
+                    unknown_boundary=0.0 if component.bounded else 1.0,
+                )
+
+    def register_agent(self, agent: AgentState) -> AgentState:
+        self.sync_regions()
+        if not agent.current_region:
+            agent.current_region = self.ledger.goal.root_component
+        if agent.current_region not in self.regions:
+            raise ValueError(f"unknown agent region: {agent.current_region!r}")
+        if agent.agent_id in self.agents:
+            raise ValueError(f"duplicate agent_id: {agent.agent_id!r}")
+        self.agents[agent.agent_id] = agent
+        self._emit("agent_registered", agent_id=agent.agent_id, role=agent.role)
+        return agent
+
+    def register_provider(self, provider_id: str, provider: ExpansionProvider) -> None:
+        """Register a reusable open-world expansion provider."""
+        provider_id = str(provider_id).strip()
+        if not provider_id:
+            raise ValueError("provider_id is required")
+        if not callable(provider):
+            raise TypeError("provider must be callable")
+        self.providers[provider_id] = provider
+
+    def resume_provider(self, region_id: str, provider_id: str) -> None:
+        """Explicitly reopen a low-yield route without discarding its cursor."""
+        stats = self.provider_stats[self._provider_key(region_id, provider_id)]
+        stats.paused = False
+        stats.consecutive_zero = 0
+        stats.pause_reason = None
+
+    def attach_provider(self, region_id: str, provider_id: str) -> None:
+        self._region(region_id)
+        if provider_id not in self.providers:
+            raise ValueError(f"unknown provider: {provider_id!r}")
+        ids = self.region_providers.setdefault(region_id, [])
+        if provider_id not in ids:
+            ids.append(provider_id)
+
+    def _provider_key(self, region_id: str, provider_id: str) -> str:
+        return f"{region_id}::{provider_id}"
+
+    def _provider_candidates(self, region_id: str) -> List[str]:
+        return [
+            provider_id
+            for provider_id in self.region_providers.get(region_id, [])
+            if provider_id in self.providers
+            and not self.provider_stats.setdefault(self._provider_key(region_id, provider_id), ExpansionStats()).exhausted
+            and not self.provider_stats[self._provider_key(region_id, provider_id)].paused
+        ]
+
+    def _choose_provider(self, region_id: str) -> Optional[str]:
+        candidates = self._provider_candidates(region_id)
+        if not candidates:
+            return None
+        # Least-attempt scheduling prevents a productive source from starving
+        # unexplored strategies. Cursors are retained when switching sources.
+        return min(candidates, key=lambda provider_id: (
+            self.provider_stats[self._provider_key(region_id, provider_id)].attempts,
+            self.provider_stats[self._provider_key(region_id, provider_id)].consecutive_zero,
+            candidates.index(provider_id),
+        ))
+
+    def expand_region(self, agent_id: str, region_id: Optional[str] = None) -> Optional[tuple[str, ExpansionBatch]]:
+        """Run the currently selected provider for an open region."""
+        agent = self.agents[agent_id]
+        region = self._region(region_id or agent.current_region)
+        provider_id = self._choose_provider(region.region_id)
+        if provider_id is None:
+            return None
+        key = self._provider_key(region.region_id, provider_id)
+        cursor = self.provider_cursors.setdefault(key, SearchCursor(provider_id=provider_id))
+        stats = self.provider_stats.setdefault(key, ExpansionStats())
+        try:
+            batch = self.providers[provider_id](region, cursor, agent, self)
+        except Exception as exc:
+            stats.attempts += 1
+            stats.errors += 1
+            stats.last_error = f"{type(exc).__name__}: {exc}"
+            stats.last_gain = 0
+            self.expansion_history.append({
+                "region_id": region.region_id,
+                "provider_id": provider_id,
+                "mode": cursor.mode,
+                "produced": 0,
+                "discoveries": 0,
+                "exhausted": False,
+                "error": stats.last_error,
+            })
+            self._emit(
+                "expansion_error",
+                agent_id=agent_id,
+                region_id=region.region_id,
+                provider_id=provider_id,
+                error=stats.last_error,
+            )
+            return provider_id, ExpansionBatch(cursor=cursor, notes=stats.last_error)
+        if not isinstance(batch, ExpansionBatch):
+            raise TypeError("expansion provider must return ExpansionBatch")
+        if batch.cursor is not None and batch.cursor.provider_id != provider_id:
+            raise ValueError(
+                f"provider {provider_id!r} returned cursor for {batch.cursor.provider_id!r}"
+            )
+        stats.attempts += 1
+        stats.produced += len(batch.options)
+        stats.examined += max(0, int(batch.examined))
+        stats.matched += max(0, int(batch.matched))
+        stats.filtered += max(0, int(batch.filtered))
+        stats.discoveries += len(batch.discoveries)
+        stats.exhausted = bool(batch.exhausted)
+        stats.truncated = bool(batch.truncated)
+        stats.paused = bool(batch.paused or batch.truncated)
+        stats.pause_reason = "depth_cap" if batch.truncated else ("provider_paused" if batch.paused else None)
+        stats.last_error = None
+        self.provider_cursors[key] = batch.cursor or SearchCursor(
+            provider_id=provider_id,
+            mode=cursor.mode,
+            offset=cursor.offset + len(batch.options),
+            token=cursor.token,
+            query=cursor.query,
+            metadata=dict(cursor.metadata),
+        )
+        if batch.exhausted:
+            self.provider_rotation[region.region_id] = self.provider_rotation.get(region.region_id, 0) + 1
+        self.expansion_history.append({
+            "region_id": region.region_id,
+            "provider_id": provider_id,
+            "mode": self.provider_cursors[key].mode,
+            "produced": len(batch.options),
+            "examined": batch.examined,
+            "matched": batch.matched,
+            "filtered": batch.filtered,
+            "duplicates": batch.duplicates,
+            "discoveries": len(batch.discoveries),
+            "exhausted": batch.exhausted,
+            "truncated": batch.truncated,
+            "paused": batch.paused,
+            "notes": batch.notes,
+        })
+        self._emit(
+            "expansion_attempt",
+            agent_id=agent_id,
+            region_id=region.region_id,
+            provider_id=provider_id,
+            produced=len(batch.options),
+            examined=batch.examined,
+            matched=batch.matched,
+            filtered=batch.filtered,
+            duplicates=batch.duplicates,
+            discoveries=len(batch.discoveries),
+            exhausted=batch.exhausted,
+        )
+        return provider_id, batch
+
+    def record_expansion_gain(
+        self,
+        region_id: str,
+        provider_id: str,
+        *,
+        novel: int,
+        duplicates: int,
+        new_discoveries: int = 0,
+        zero_yield_patience: int = 3,
+    ) -> None:
+        stats = self.provider_stats.setdefault(self._provider_key(region_id, provider_id), ExpansionStats())
+        stats.novel += max(0, int(novel))
+        stats.duplicates += max(0, int(duplicates))
+        stats.new_discoveries += max(0, int(new_discoveries))
+        stats.last_gain = max(0, int(novel)) + max(0, int(new_discoveries))
+        if self.expansion_history and self.expansion_history[-1].get("error"):
+            # Transport failures provide no evidence about relevance or saturation.
+            stats.paused = True
+            stats.pause_reason = "provider_error"
+            self.expansion_history[-1].update({"paused": True, "yield_unknown": True})
+            return
+        if stats.truncated or stats.paused:
+            self.expansion_history[-1].update({"truncated": stats.truncated, "paused": True,
+                                               "pause_reason": stats.pause_reason})
+            return
+        stats.consecutive_zero = stats.consecutive_zero + 1 if stats.last_gain == 0 else 0
+        stats.blocked += int(stats.last_gain == 0)
+        stats.paused = stats.consecutive_zero >= zero_yield_patience
+        stats.pause_reason = "zero_yield" if stats.paused else None
+        if self.expansion_history:
+            self.expansion_history[-1].update({
+                "novel": novel, "duplicates": duplicates,
+                "new_discoveries": new_discoveries,
+                "consecutive_zero": stats.consecutive_zero, "paused": stats.paused,
+            })
+        if stats.last_gain > 0:
+            stats.last_error = None
+
+    def expansion_report(self) -> Dict[str, Dict[str, Any]]:
+        result = {}
+        for key, value in self.provider_stats.items():
+            item = value.to_dict()
+            cursor = self.provider_cursors.get(key)
+            item["cursor"] = cursor.to_dict() if cursor else None
+            result[key] = item
+        return result
+
+    def _emit(self, kind: str, **payload: Any) -> Dict[str, Any]:
+        event = {
+            "kind": kind,
+            "goal_version": self.goal_version,
+            "domain_version": self.domain_version,
+            **payload,
+        }
+        self.events.append(event)
+        return event
+
+    def _region(self, region_id: Optional[str]) -> DomainRegion:
+        self.sync_regions()
+        region_id = region_id or self.ledger.goal.root_component
+        if region_id not in self.regions:
+            raise ValueError(f"unknown region: {region_id!r}")
+        return self.regions[region_id]
+
+    def spawn_boundary_probe(
+        self,
+        agent_id: str,
+        region_id: Optional[str] = None,
+        *,
+        action: str = "sense_unknown_boundary",
+        expected_gain: float = 0.65,
+    ) -> Option:
+        agent = self.agents[agent_id]
+        region = self._region(region_id or agent.current_region)
+        # Keep one live probe per region, but allow a new probe after the
+        # previous one has been consumed.  The agent/path component prevents
+        # an open-world region from getting stuck on one already-verified
+        # option.
+        live_probe = next(
+            (
+                item
+                for item in self.ledger.options.values()
+                if item.component_id == region.region_id
+                and item.kind == "boundary_probe"
+                and self.ledger.status.get(item.option_id) == OptionStatus.FRONTIER.value
+            ),
+            None,
+        )
+        if live_probe is not None:
+            return live_probe
+        probe_id = f"probe-{stable_id(region.region_id, action, agent_id, len(agent.path_history), self.domain_version)}"
+        option = Option(
+            option_id=probe_id,
+            component_id=region.region_id,
+            title=f"probe unknown boundary of {region.label}",
+            vector={
+                "boundary_probe": 1.0,
+                "unknown_boundary": region.unknown_boundary,
+                "probe_index": float(len(agent.path_history)),
+            },
+            parent_id=agent.current_node,
+            actions=[action],
+            expected_gain=expected_gain,
+            uncertainty=max(0.5, region.unknown_boundary),
+            cost=1.0,
+            risk=0.1,
+            kind="boundary_probe",
+        )
+        if self.ledger.add_option(option):
+            self.novelty[option.option_id] = 1.0
+            self._emit(
+                "boundary_probe_created",
+                agent_id=agent_id,
+                region_id=region.region_id,
+                option_id=option.option_id,
+            )
+            return option
+        existing_id = self.ledger.signatures.get(option.signature)
+        if existing_id is None:
+            raise RuntimeError("boundary probe was rejected without a deduplicated option")
+        return self.ledger.options[existing_id]
+
+    def _score(self, agent: AgentState, option: Option) -> float:
+        visits = self.visit_density.get(option.option_id, 0)
+        novelty = self.novelty.get(option.option_id, 1.0 / (1.0 + visits))
+        pheromone = self.pheromone.get(option.option_id, 0.0)
+        gain = option.expected_gain * (0.5 + option.uncertainty)
+        cost = max(0.1, option.cost * (1.0 + option.risk))
+        exploration = agent.exploration_rate * novelty
+        return gain / cost + exploration + 0.15 * pheromone
+
+    def choose_move(self, agent_id: str, options: Sequence[Option]) -> Optional[Option]:
+        if not options:
+            return None
+        agent = self.agents[agent_id]
+        scored = [(self._score(agent, option), option) for option in options]
+        scored.sort(key=lambda pair: (-pair[0], pair[1].option_id))
+        if len(scored) > 1 and self.rng.random() < agent.exploration_rate:
+            # Explore among the strongest novel moves, keeping a reproducible
+            # stochastic branch for the same seed.
+            top_score = scored[0][0]
+            pool = [option for score, option in scored if score >= top_score * 0.85]
+            return self.rng.choice(pool)
+        return scored[0][1]
+
+    def move(self, agent_id: str, option: Option, reward: float = 0.0) -> None:
+        agent = self.agents[agent_id]
+        region = self._region(option.component_id)
+        agent.current_region = region.region_id
+        agent.current_node = option.option_id
+        agent.path_history.append(option.option_id)
+        agent.status = "moving"
+        agent.energy = max(0.0, agent.energy - option.cost)
+        agent.remember(option.title)
+        region.visits += 1
+        self.visit_density[option.option_id] = self.visit_density.get(option.option_id, 0) + 1
+        self.novelty[option.option_id] = 1.0 / (1.0 + self.visit_density[option.option_id])
+        self.deposit_pheromone(option.option_id, max(0.0, reward))
+        self._emit("agent_moved", agent_id=agent_id, option_id=option.option_id, region_id=region.region_id)
+
+    def deposit_pheromone(self, node_id: str, amount: float = 1.0) -> None:
+        self.pheromone[node_id] = self.pheromone.get(node_id, 0.0) + max(0.0, amount)
+
+    def evaporate_pheromone(self) -> None:
+        for node_id in list(self.pheromone):
+            self.pheromone[node_id] *= self.pheromone_decay
+            if self.pheromone[node_id] < 1e-9:
+                del self.pheromone[node_id]
+
+    def observe(self, agent_id: str, observation: Observation) -> List[DiscoveryProposal]:
+        agent = self.agents[agent_id]
+        for fact in observation.facts:
+            agent.remember(fact)
+        if observation.notes:
+            agent.remember(observation.notes)
+        if agent.current_node:
+            self.deposit_pheromone(agent.current_node, observation.evidence_strength)
+            option = self.ledger.options.get(agent.current_node)
+            if option is not None and option.kind == "boundary_probe" and observation.success:
+                region = self._region(agent.current_region)
+                region.known_boundary = min(
+                    1.0, region.known_boundary + 0.05 * max(observation.evidence_strength, 0.1)
+                )
+                region.unknown_boundary = max(
+                    0.0, region.unknown_boundary - 0.03 * max(observation.evidence_strength, 0.1)
+                )
+        proposals: List[DiscoveryProposal] = []
+        for discovery in observation.discoveries:
+            proposal = self.submit_discovery(agent_id, discovery)
+            proposals.append(proposal)
+        agent.discoveries += len(proposals)
+        self._emit(
+            "observation_shared",
+            agent_id=agent_id,
+            node_id=agent.current_node,
+            discovery_count=len(proposals),
+            evidence_strength=observation.evidence_strength,
+        )
+        return proposals
+
+    def submit_discovery(self, agent_id: str, discovery: Mapping[str, Any]) -> DiscoveryProposal:
+        if agent_id not in self.agents:
+            raise ValueError(f"unknown agent_id: {agent_id!r}")
+        kind = str(discovery.get("kind", "boundary_expansion"))
+        title = str(discovery.get("title", "")).strip()
+        if not title:
+            raise ValueError("discovery title is required")
+        region_id = discovery.get("region_id") or self.agents[agent_id].current_region
+        payload = dict(discovery.get("payload", {}))
+        proposal_id = str(
+            discovery.get("proposal_id")
+            or f"proposal-{stable_id(kind, title.lower(), region_id, payload)}"
+        )
+        confidence = min(1.0, max(0.0, float(discovery.get("confidence", 0.5))))
+        proposal = self.proposals.get(proposal_id)
+        if proposal is None:
+            proposal = DiscoveryProposal(
+                proposal_id=proposal_id,
+                kind=kind,
+                title=title,
+                source_agent=agent_id,
+                region_id=str(region_id) if region_id else None,
+                payload=payload,
+                evidence_refs=[str(item) for item in discovery.get("evidence_refs", [])],
+                confidence=confidence,
+                supporting_agents=[agent_id],
+                goal_version=self.goal_version,
+                domain_version=self.domain_version,
+            )
+            self.proposals[proposal_id] = proposal
+            self._emit(
+                "discovery_proposed",
+                proposal_id=proposal_id,
+                agent_id=agent_id,
+                proposal_kind=kind,
+                title=title,
+            )
+        else:
+            if agent_id not in proposal.supporting_agents:
+                proposal.supporting_agents.append(agent_id)
+            # Repeated submissions add support, but are not an evidence review.
+            proposal.confidence = max(proposal.confidence, confidence)
+            proposal.status = "reviewing"
+            self._emit(
+                "discovery_repeated",
+                proposal_id=proposal_id,
+                agent_id=agent_id,
+                support_count=proposal.support_count,
+            )
+        return proposal
+
+    def review_proposal(
+        self,
+        proposal_id: str,
+        reviewer_id: str,
+        *,
+        approve: bool,
+        evidence_strength: float,
+        note: str = "",
+        evidence_refs: Sequence[str] = (),
+    ) -> DiscoveryProposal:
+        if reviewer_id not in self.agents:
+            raise ValueError(f"unknown reviewer_id: {reviewer_id!r}")
+        proposal = self.proposals[proposal_id]
+        if reviewer_id == proposal.source_agent:
+            raise ValueError("proposal review must come from an independent agent")
+        independent_refs = sorted({str(ref).strip() for ref in evidence_refs if str(ref).strip()} -
+                                  set(proposal.evidence_refs))
+        if not independent_refs:
+            raise ValueError("proposal review requires evidence_refs independent of the proposal source")
+        evidence_strength = min(1.0, max(0.0, float(evidence_strength)))
+        proposal.confidence = max(proposal.confidence, evidence_strength)
+        if approve:
+            if reviewer_id not in proposal.supporting_agents:
+                proposal.supporting_agents.append(reviewer_id)
+            if reviewer_id not in proposal.reviewed_agents:
+                proposal.reviewed_agents.append(reviewer_id)
+            proposal.challenging_agents = [
+                item for item in proposal.challenging_agents if item != reviewer_id
+            ]
+        else:
+            if reviewer_id not in proposal.challenging_agents:
+                proposal.challenging_agents.append(reviewer_id)
+        proposal.review_evidence_refs = sorted(set(proposal.review_evidence_refs) | set(independent_refs))
+        if note:
+            proposal.review_notes.append(note)
+        proposal.status = "reviewing"
+        self._emit(
+            "discovery_reviewed",
+            proposal_id=proposal_id,
+            reviewer_id=reviewer_id,
+            approve=approve,
+            support_count=proposal.support_count,
+            challenge_count=proposal.challenge_count,
+        )
+        self.try_commit(proposal_id)
+        return proposal
+
+    def try_commit(self, proposal_id: str) -> bool:
+        proposal = self.proposals[proposal_id]
+        if proposal.status == "committed":
+            return True
+        if proposal.support_count < self.min_support:
+            return False
+        if not proposal.reviewed_agents:
+            return False
+        if proposal.confidence < self.consensus_threshold:
+            return False
+        if proposal.challenge_count >= proposal.support_count:
+            return False
+        committed = self._apply_proposal(proposal)
+        if committed:
+            proposal.status = "committed"
+            self._emit(
+                "discovery_committed",
+                proposal_id=proposal_id,
+                proposal_kind=proposal.kind,
+                title=proposal.title,
+                support_count=proposal.support_count,
+            )
+        return committed
+
+    def _apply_proposal(self, proposal: DiscoveryProposal) -> bool:
+        kind = proposal.kind
+        payload = proposal.payload
+        if kind in {"new_domain", "split_domain"}:
+            region_id = str(payload.get("component_id") or stable_id("region", proposal.title))
+            if region_id not in self.ledger.components:
+                parent_id = proposal.region_id or self.ledger.goal.root_component
+                self.ledger.add_component(
+                    DomainComponent(
+                        component_id=region_id,
+                        label=str(payload.get("label") or proposal.title),
+                        bounded=bool(payload.get("bounded", False)),
+                        metadata={"discovered_by": proposal.source_agent, "proposal_id": proposal.proposal_id},
+                    )
+                )
+                self.regions[region_id] = DomainRegion(
+                    region_id=region_id,
+                    label=str(payload.get("label") or proposal.title),
+                    parent_id=parent_id,
+                    obligations=list(payload.get("obligations", [])),
+                    confidence=proposal.confidence,
+                    semantic_vector=dict(payload.get("semantic_vector", {})),
+                    unknown_boundary=0.0 if bool(payload.get("bounded", False)) else 1.0,
+                )
+                parent = self._region(parent_id)
+                parent.add_neighbor(region_id)
+                self.regions[region_id].add_neighbor(parent_id)
+                for provider_id in self.region_providers.get(parent_id, []):
+                    if provider_id in self.providers:
+                        self.attach_provider(region_id, provider_id)
+            raw_option = payload.get("option")
+            if raw_option:
+                option = raw_option if isinstance(raw_option, Option) else Option(**dict(raw_option))
+                if self.ledger.add_option(option):
+                    self.novelty[option.option_id] = 1.0
+            self.domain_version += 1
+            self.domain_history.append(
+                {"version": self.domain_version, "regions": {key: value.to_dict() for key, value in self.regions.items()}}
+            )
+            return True
+        if kind in {"new_obligation", "obligation_refinement"}:
+            obligation = str(payload.get("obligation") or proposal.title).strip()
+            if not obligation:
+                return False
+            if obligation not in self.ledger.goal.obligations:
+                self.ledger.goal.obligations.append(obligation)
+                self.ledger.obligation_evidence.setdefault(obligation, [])
+                for region in self.regions.values():
+                    if obligation not in region.obligations:
+                        region.obligations.append(obligation)
+                self.goal_version += 1
+                self.goal_history.append({"version": self.goal_version, "goal": self.ledger.goal.to_dict()})
+            return True
+        if kind == "new_constraint":
+            key = str(payload.get("key", proposal.title)).strip()
+            if not key:
+                return False
+            value = payload.get("value", True)
+            if self.ledger.goal.constraints.get(key) != value:
+                self.ledger.goal.constraints[key] = value
+                self.goal_version += 1
+                self.goal_history.append({"version": self.goal_version, "goal": self.ledger.goal.to_dict()})
+            return True
+        if kind == "new_search_strategy":
+            provider_id = str(payload.get("provider_id", "")).strip()
+            region_id = str(payload.get("region_id") or proposal.region_id or self.ledger.goal.root_component).strip()
+            if not provider_id or provider_id not in self.providers or region_id not in self.regions:
+                return False
+            before = list(self.region_providers.get(region_id, []))
+            self.attach_provider(region_id, provider_id)
+            if before == self.region_providers.get(region_id, []):
+                return True
+            self.domain_version += 1
+            self.domain_history.append({
+                "version": self.domain_version,
+                "regions": {key: value.to_dict() for key, value in self.regions.items()},
+                "region_providers": {key: list(value) for key, value in self.region_providers.items()},
+            })
+            return True
+        if kind == "new_alias":
+            region = self._region(proposal.region_id)
+            before = list(region.aliases)
+            region.add_alias(str(payload.get("alias") or proposal.title))
+            if before == region.aliases:
+                return True
+            region.version += 1
+            self.domain_version += 1
+            self.domain_history.append(
+                {"version": self.domain_version, "regions": {key: value.to_dict() for key, value in self.regions.items()}}
+            )
+            return True
+        if kind == "new_bridge":
+            left = str(payload.get("left") or proposal.region_id or "")
+            right = str(payload.get("right") or "")
+            if left not in self.regions or right not in self.regions:
+                return False
+            self.regions[left].add_neighbor(right)
+            self.regions[right].add_neighbor(left)
+            self.ledger.edges.setdefault(left, set()).add(right)
+            self.ledger.edges.setdefault(right, set()).add(left)
+            self.domain_version += 1
+            self.domain_history.append(
+                {"version": self.domain_version, "regions": {key: value.to_dict() for key, value in self.regions.items()}}
+            )
+            return True
+        if kind in {"new_option", "boundary_expansion"}:
+            raw_option = payload.get("option")
+            if raw_option:
+                option = raw_option if isinstance(raw_option, Option) else Option(**dict(raw_option))
+                added = self.ledger.add_option(option)
+                if added:
+                    self.novelty[option.option_id] = 1.0
+                return added or option.option_id in self.ledger.options
+            region = self._region(proposal.region_id)
+            changed = False
+            if "unknown_boundary" in payload:
+                value = min(1.0, max(0.0, float(payload["unknown_boundary"])))
+                if value != region.unknown_boundary:
+                    region.unknown_boundary = value
+                    changed = True
+            if "known_boundary" in payload:
+                value = min(1.0, max(0.0, float(payload["known_boundary"])))
+                if value != region.known_boundary:
+                    region.known_boundary = value
+                    changed = True
+            if changed:
+                region.version += 1
+                self.domain_version += 1
+                self.domain_history.append(
+                    {"version": self.domain_version, "regions": {key: value.to_dict() for key, value in self.regions.items()}}
+                )
+            return changed
+        return False
+
+    def commit_ready(self) -> List[str]:
+        committed: List[str] = []
+        for proposal_id in list(self.proposals):
+            if self.try_commit(proposal_id):
+                committed.append(proposal_id)
+        return committed
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "goal_version": self.goal_version,
+            "domain_version": self.domain_version,
+            "regions": {key: value.to_dict() for key, value in self.regions.items()},
+            "agents": {key: value.to_dict() for key, value in self.agents.items()},
+            "pheromone": dict(self.pheromone),
+            "novelty": dict(self.novelty),
+            "visit_density": dict(self.visit_density),
+            "proposals": {key: value.to_dict() for key, value in self.proposals.items()},
+            "events": list(self.events),
+            "goal_history": list(self.goal_history),
+            "domain_history": list(self.domain_history),
+            "region_providers": {key: list(value) for key, value in self.region_providers.items()},
+            "provider_cursors": {key: value.to_dict() for key, value in self.provider_cursors.items()},
+            "provider_stats": {key: value.to_dict() for key, value in self.provider_stats.items()},
+            "provider_rotation": dict(self.provider_rotation),
+            "expansion_history": list(self.expansion_history),
+        }
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    @classmethod
+    def load(cls, path: Path, ledger: SearchLedger) -> "SwarmCoordinator":
+        """Restore coordinator state against an already restored ledger."""
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        coordinator = cls(ledger)
+        coordinator.goal_version = int(raw.get("goal_version", 1))
+        coordinator.domain_version = int(raw.get("domain_version", 1))
+        coordinator.regions = {
+            key: DomainRegion(**value) for key, value in raw.get("regions", {}).items()
+        }
+        for value in raw.get("agents", {}).values():
+            agent = AgentState(**value)
+            if agent.current_region not in coordinator.regions:
+                agent.current_region = ledger.goal.root_component
+            coordinator.register_agent(agent)
+        coordinator.pheromone = {str(key): float(value) for key, value in raw.get("pheromone", {}).items()}
+        coordinator.novelty = {str(key): float(value) for key, value in raw.get("novelty", {}).items()}
+        coordinator.visit_density = {
+            str(key): int(value) for key, value in raw.get("visit_density", {}).items()
+        }
+        coordinator.proposals = {
+            key: DiscoveryProposal(**value) for key, value in raw.get("proposals", {}).items()
+        }
+        coordinator.events = list(raw.get("events", []))
+        coordinator.goal_history = list(raw.get("goal_history", []))
+        coordinator.domain_history = list(raw.get("domain_history", []))
+        coordinator.region_providers = {
+            key: list(value) for key, value in raw.get("region_providers", {}).items()
+        }
+        coordinator.provider_cursors = {
+            key: SearchCursor(**value) for key, value in raw.get("provider_cursors", {}).items()
+        }
+        coordinator.provider_stats = {
+            key: ExpansionStats(**value) for key, value in raw.get("provider_stats", {}).items()
+        }
+        coordinator.provider_rotation = {
+            str(key): int(value) for key, value in raw.get("provider_rotation", {}).items()
+        }
+        coordinator.expansion_history = list(raw.get("expansion_history", []))
+        return coordinator
+
+
+BoundaryGenerator = Callable[[AgentState, DomainRegion, "SwarmCoordinator"], Sequence[Option]]
+ProposalReviewer = Callable[
+    [DiscoveryProposal, AgentState, GoalSpec], tuple[bool, float, str, Sequence[str]]
+]
+
+
+class SwarmSearchEngine:
+    """Run several agents over a shared frontier and evolving map."""
+
+    def __init__(
+        self,
+        ledger: SearchLedger,
+        generators: Mapping[str, Callable[[DomainComponent, int, int], CandidateBatch]],
+        executor: Callable[[Option, GoalSpec], Observation],
+        coordinator: SwarmCoordinator,
+        *,
+        boundary_generator: Optional[BoundaryGenerator] = None,
+        proposal_reviewer: Optional[ProposalReviewer] = None,
+        verifier: Optional[EvidenceVerifier] = None,
+        providers: Optional[Mapping[str, ExpansionProvider]] = None,
+        provider_map: Optional[ProviderMap] = None,
+        max_expansions: int = 1000,
+        zero_yield_patience: int = 3,
+        expansion_only: bool = False,
+        max_rounds: int = 100,
+        max_steps: int = 1000,
+    ) -> None:
+        if max_rounds <= 0 or max_steps <= 0:
+            raise ValueError("max_rounds and max_steps must be positive")
+        if max_expansions <= 0 or zero_yield_patience <= 0:
+            raise ValueError("expansion budget and patience must be positive")
+        if not coordinator.agents:
+            raise ValueError("SwarmSearchEngine requires at least one agent")
+        self.ledger = ledger
+        self.generators = dict(generators)
+        self.executor = executor
+        self.coordinator = coordinator
+        self.boundary_generator = boundary_generator
+        self.proposal_reviewer = proposal_reviewer
+        self.verifier = verifier or EvidenceVerifier()
+        for provider_id, provider in (providers or {}).items():
+            self.coordinator.register_provider(provider_id, provider)
+        for region_id, provider_ids in (provider_map or {}).items():
+            for provider_id in provider_ids:
+                self.coordinator.attach_provider(region_id, provider_id)
+        self.max_rounds = max_rounds
+        self.max_steps = max_steps
+        self.steps = 0
+        self.max_expansions = max_expansions
+        self.zero_yield_patience = zero_yield_patience
+        self.expansion_only = bool(expansion_only)
+        self.expansions = 0
+
+    def _widen_component(self, component: DomainComponent) -> None:
+        generator = self.generators.get(component.component_id)
+        if generator is None or component.exhausted:
+            return
+        width = max(1, int(2.0 * (component.visits + 1) ** 0.5))
+        batch = generator(component, component.generated_cursor, width)
+        component.generated_cursor += len(batch.options)
+        component.exhausted = batch.exhausted
+        for option in batch.options:
+            if self.ledger.add_option(option):
+                self.coordinator.novelty[option.option_id] = 1.0
+
+    def _spawn_boundary_options(self, agent: AgentState) -> None:
+        region = self.coordinator._region(agent.current_region)
+        component = self.ledger.components[region.region_id]
+        managed = bool(self.coordinator.region_providers)
+        if managed:
+            # Search expansion routes globally, including disconnected regions.
+            regions = [r for r in self.coordinator.regions.values()
+                       if self.coordinator._provider_candidates(r.region_id)]
+            if not regions or self.expansions >= self.max_expansions:
+                return
+            region = min(regions, key=lambda r: sum(
+                self.coordinator.provider_stats.get(
+                    self.coordinator._provider_key(r.region_id, pid), ExpansionStats()
+                ).attempts for pid in self.coordinator.region_providers.get(r.region_id, [])
+            ))
+        elif component.bounded and region.unknown_boundary <= 0.0:
+            return
+        expansion = self.coordinator.expand_region(agent.agent_id, region.region_id)
+        if expansion is not None:
+            self.expansions += 1
+            provider_id, batch = expansion
+            proposals_before = set(self.coordinator.proposals)
+            novel = 0
+            duplicates = 0
+            for option in batch.options:
+                try:
+                    if self.ledger.add_option(option):
+                        self.coordinator.novelty[option.option_id] = 1.0
+                        novel += 1
+                    else:
+                        duplicates += 1
+                except ValueError:
+                    self.coordinator.submit_discovery(
+                        agent.agent_id,
+                        {
+                            "kind": "new_domain",
+                            "title": f"new component: {option.component_id}",
+                            "region_id": region.region_id,
+                            "payload": {"component_id": option.component_id, "label": option.component_id,
+                                        "option": dict(option.__dict__)},
+                            "confidence": 0.5,
+                            "evidence_refs": list(option.evidence_refs),
+                        },
+                    )
+            for discovery in batch.discoveries:
+                self.coordinator.submit_discovery(agent.agent_id, discovery)
+            self.coordinator.record_expansion_gain(
+                region.region_id, provider_id, novel=novel, duplicates=duplicates + batch.duplicates,
+                new_discoveries=len(set(self.coordinator.proposals) - proposals_before),
+                zero_yield_patience=self.zero_yield_patience,
+            )
+            return
+        options: Sequence[Option]
+        if self.boundary_generator is None:
+            options = [self.coordinator.spawn_boundary_probe(agent.agent_id, region.region_id)]
+        else:
+            options = self.boundary_generator(agent, region, self.coordinator)
+            for option in options:
+                if self.ledger.add_option(option):
+                    self.coordinator.novelty[option.option_id] = 1.0
+
+    def _ingest_observation_options(self, agent: AgentState, observation: Observation) -> None:
+        for new_option in observation.new_options:
+            try:
+                if self.ledger.add_option(new_option):
+                    self.coordinator.novelty[new_option.option_id] = 1.0
+            except ValueError:
+                # An adapter may discover an option in a component that was
+                # not in the map yet.  Turn that fact into a versioned domain
+                # proposal instead of losing the observation.
+                self.coordinator.submit_discovery(
+                    agent.agent_id,
+                    {
+                        "kind": "new_domain",
+                        "title": f"new component: {new_option.component_id}",
+                        "region_id": agent.current_region,
+                        "payload": {
+                            "component_id": new_option.component_id,
+                            "label": new_option.component_id,
+                            "option": {
+                                "option_id": new_option.option_id,
+                                "component_id": new_option.component_id,
+                                "title": new_option.title,
+                                "vector": dict(new_option.vector),
+                                "parent_id": new_option.parent_id,
+                                "actions": list(new_option.actions),
+                                "expected_gain": new_option.expected_gain,
+                                "uncertainty": new_option.uncertainty,
+                                "cost": new_option.cost,
+                                "risk": new_option.risk,
+                                "evidence_refs": list(new_option.evidence_refs),
+                                "bridge_to": new_option.bridge_to,
+                                "kind": new_option.kind,
+                            },
+                        },
+                        "confidence": observation.evidence_strength,
+                        "evidence_refs": list(new_option.evidence_refs),
+                    },
+                )
+
+    def _has_open_world_pending(self) -> bool:
+        return any(not component.bounded for component in self.ledger.components.values())
+
+    def _review_pending(self) -> None:
+        if self.proposal_reviewer is None:
+            return
+        agents = list(self.coordinator.agents.values())
+        for proposal in list(self.coordinator.proposals.values()):
+            if proposal.status == "committed":
+                continue
+            reviewers = [
+                agent
+                for agent in agents
+                if agent.agent_id != proposal.source_agent
+                and agent.agent_id not in proposal.reviewed_agents
+                and agent.agent_id not in proposal.challenging_agents
+            ]
+            for reviewer in reviewers:
+                result = self.proposal_reviewer(
+                    proposal, reviewer, self.ledger.goal
+                )
+                if len(result) != 4:
+                    self.coordinator._emit("discovery_review_skipped", proposal_id=proposal.proposal_id,
+                                           reviewer_id=reviewer.agent_id, reason="review evidence_refs missing")
+                    break
+                approve, evidence_strength, note, evidence_refs = result
+                self.coordinator.review_proposal(
+                    proposal.proposal_id,
+                    reviewer.agent_id,
+                    approve=approve,
+                    evidence_strength=evidence_strength,
+                    note=note,
+                    evidence_refs=evidence_refs,
+                )
+                if proposal.status == "committed":
+                    break
+
+    def run(self) -> SwarmReport:
+        self.steps = 0
+        self.expansions = 0
+        stop_reason = "budget_exhausted"
+        rounds = 0
+        for rounds in range(1, self.max_rounds + 1):
+            self.coordinator.sync_regions()
+            for component in list(self.ledger.components.values()):
+                self._widen_component(component)
+            for agent in list(self.coordinator.agents.values()):
+                if self.steps >= self.max_steps:
+                    break
+                self._spawn_boundary_options(agent)
+                if self.expansion_only:
+                    agent.status = "idle"
+                    continue
+                frontier = [
+                    option for option in self.ledger.options.values()
+                    if self.ledger.status.get(option.option_id) == OptionStatus.FRONTIER.value
+                ]
+                option = self.coordinator.choose_move(agent.agent_id, frontier)
+                if option is None:
+                    agent.status = "idle"
+                    continue
+                self.ledger.status[option.option_id] = OptionStatus.SCHEDULED.value
+                self.coordinator.move(agent.agent_id, option)
+                observation = self.executor(option, self.ledger.goal)
+                self._ingest_observation_options(agent, observation)
+                self.ledger.record(option, observation, self.verifier)
+                self.coordinator.observe(agent.agent_id, observation)
+                self.steps += 1
+            self._review_pending()
+            self.coordinator.commit_ready()
+            self.coordinator.evaporate_pheromone()
+            if self.steps >= self.max_steps:
+                stop_reason = "budget_exhausted"
+                break
+            frontier_open = any(
+                self.ledger.status.get(option.option_id) == OptionStatus.FRONTIER.value
+                for option in self.ledger.options.values()
+            )
+            proposals_open = any(
+                proposal.status in {"proposed", "reviewing"}
+                for proposal in self.coordinator.proposals.values()
+            )
+            if self.coordinator.region_providers and (self.expansion_only or not frontier_open):
+                routes_open = any(self.coordinator._provider_candidates(rid)
+                                  for rid in self.coordinator.region_providers)
+                if not routes_open and not proposals_open:
+                    stop_reason = ("expansion_routes_paused" if any(
+                        (s.paused or s.truncated) and not s.exhausted for s in self.coordinator.provider_stats.values()
+                    ) else "expansion_routes_exhausted")
+                    break
+                if self.expansions >= self.max_expansions:
+                    stop_reason = "expansion_budget_exhausted"
+                    break
+            generators_open = any(
+                not component.exhausted and component.component_id in self.generators
+                for component in self.ledger.components.values()
+            )
+            if (not self.expansion_only and not self._has_open_world_pending() and not frontier_open
+                    and not proposals_open and not generators_open):
+                if len(self.ledger.covered_obligations()) == len(self.ledger.goal.obligations):
+                    stop_reason = "all_obligations_verified"
+                else:
+                    stop_reason = "frontier_exhausted"
+                break
+        committed = [
+            proposal_id for proposal_id, proposal in self.coordinator.proposals.items()
+            if proposal.status == "committed"
+        ]
+        pending = [
+            proposal_id for proposal_id, proposal in self.coordinator.proposals.items()
+            if proposal.status in {"proposed", "reviewing"}
+        ]
+        discovered_components = sorted({
+            str(
+                proposal.payload.get("component_id")
+                or stable_id("region", proposal.title)
+            )
+            for proposal in self.coordinator.proposals.values()
+            if proposal.status == "committed"
+            and proposal.kind in {"new_domain", "split_domain"}
+        })
+        discovered_obligations = sorted({
+            proposal.title
+            for proposal in self.coordinator.proposals.values()
+            if proposal.status == "committed"
+            and proposal.kind in {"new_obligation", "obligation_refinement"}
+        })
+        return SwarmReport(
+            goal_id=self.ledger.goal.goal_id,
+            stop_reason=stop_reason,
+            rounds=rounds,
+            steps=self.steps,
+            goal_version=self.coordinator.goal_version,
+            domain_version=self.coordinator.domain_version,
+            agents={key: value.to_dict() for key, value in self.coordinator.agents.items()},
+            proposals={key: value.to_dict() for key, value in self.coordinator.proposals.items()},
+            committed_proposals=committed,
+            pending_proposals=pending,
+            discovered_components=discovered_components,
+            discovered_obligations=discovered_obligations,
+            pheromone_nodes=len(self.coordinator.pheromone),
+            visited_nodes=len(self.coordinator.visit_density),
+            expansion_stats=self.coordinator.expansion_report(),
+        )
