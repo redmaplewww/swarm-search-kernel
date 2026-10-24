@@ -78,7 +78,7 @@ def execute(option: Option, goal: GoalSpec) -> Observation:
     ...
 ```
 
-执行器必须显式返回成功、事实、证据强度、备注、新候选和可选的连通组件。异常应在适配层转换为 `Observation(success=False, notes=...)`，不要让单个工具故障破坏整个长程运行。
+执行器必须显式返回成功、事实、证据强度、备注、新候选和可选的连通组件。`success` 必须是布尔值；义务可通过 `obligation_evidence: {义务: [来源引用]}` 显式绑定来源。内核要求至少一个义务匹配后才会判为 verified。异常应在适配层转换为 `Observation(success=False, notes=...)`，不要让单个工具故障破坏整个长程运行。
 
 ### 桥接器接口
 
@@ -87,7 +87,7 @@ def bridge(left: DomainComponent, right: DomainComponent, goal: GoalSpec) -> Seq
     ...
 ```
 
-桥接选项必须设置 `kind="bridge"` 和 `bridge_to`。只有桥接执行成功且证据达到阈值，连通图才建立边。
+桥接提案只创建待执行的 `kind="bridge"` 选项；桥接选项必须设置 `kind="bridge"` 和 `bridge_to`。只有桥接执行成功且证据达到阈值，连通图才建立边。
 
 ### `SearchConfig` 与事件流
 
@@ -212,12 +212,12 @@ report = engine.run()
   `goal_version`；
 - `new_constraint` 更新目标约束和 `goal_version`；
 - `new_search_strategy` 在共识后将已注册的 Provider 挂接到指定区域并更新 `domain_version`；
-- `new_bridge` 更新已验证连通边；
+- `new_bridge` 创建待执行桥接选项，不直接更新已验证连通边；
 - `new_option` / `boundary_expansion` 把新前沿写回账本。
 
 协调器还维护访问密度、信息素、新颖度和事件流。`save(path)` 保存完整状态；
 `SwarmCoordinator.load(path, ledger)` 在恢复后的 `SearchLedger` 上恢复 Agent、
-地图、提案、版本历史和共享记忆。
+地图、提案、版本历史、共享记忆、共识策略和随机数状态。Provider 函数仍需重新注册；目标或领域版本变化后，旧提案会标记为 `stale`。
 
 `SwarmReport` 返回 `goal_version`、`domain_version`、Agent 快照、提案快照、
 已提交/待处理提案、发现的组件与义务、已访问节点数和信息素节点数。无界组件
@@ -258,8 +258,7 @@ engine = SwarmSearchEngine(
 协调器为每个区域和 Provider 保存 cursor、尝试次数、检查数、匹配数、过滤数、
 产出数、新候选数、重复数、
 blocked 次数和 exhausted 状态。当一个 Provider 没有新产出或已经耗尽时，会轮换到
-同一区域的下一个 Provider。`SwarmReport.expansion_stats` 和协调器检查点会保存这
-些边际收益数据，用于检测“继续增加预算但没有新发现”的状态。
+同一区域的下一个 Provider。传输错误不计为零收益，默认有限重试，超过重试上限后才暂停。未显式返回游标时，内核按已检查行数推进回退偏移。`SwarmReport.expansion_stats` 和协调器检查点会保存这些边际收益数据，用于检测“继续增加预算但没有新发现”的状态。
 
 ### 2026-10-22 Provider 行为修订
 
@@ -272,8 +271,8 @@ frontier 供后续筛选流程使用，避免把检索等同于审查。
 
 收益在账本去重及提案入库后计算。重复候选不算新增；连续零收益达到
 `zero_yield_patience` 时暂停该路线。网络异常单独记录 `errors`/`last_error`，
-暂停路线并保留游标，不增加零收益计数。调用
-`resume_provider(region_id, provider_id)` 可以清除暂停并继续。
+保留游标并按有限重试策略恢复，不增加零收益计数；超过 `error_retry_limit` 后才暂停。
+调用 `resume_provider(region_id, provider_id)` 可以清除暂停并继续。
 
 停止原因：`expansion_budget_exhausted` 表示扩张调用预算用尽；
 `expansion_routes_paused` 表示还有因错误或零收益暂停的路线；

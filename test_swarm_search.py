@@ -197,6 +197,54 @@ class SwarmSearchTests(unittest.TestCase):
         self.assertEqual(restored.visit_density, coordinator.visit_density)
         self.assertEqual(restored.domain_version, coordinator.domain_version)
 
+    def test_checkpoint_round_trip_preserves_policy_and_rng(self):
+        ledger = self.make_ledger()
+        coordinator = SwarmCoordinator(
+            ledger, [AgentState("scout-a")], min_support=4,
+            consensus_threshold=0.91, pheromone_decay=0.5, seed=42,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "swarm-policy.json"
+            coordinator.save(path)
+            restored = SwarmCoordinator.load(path, ledger)
+        self.assertEqual(restored.min_support, 4)
+        self.assertEqual(restored.consensus_threshold, 0.91)
+        self.assertEqual(restored.pheromone_decay, 0.5)
+        self.assertEqual(restored.rng.getstate(), coordinator.rng.getstate())
+
+    def test_stale_proposal_cannot_commit_after_goal_version_changes(self):
+        ledger = self.make_ledger()
+        coordinator = self.make_coordinator(ledger)
+        coordinator.submit_discovery(
+            "scout-a", {"proposal_id": "first", "kind": "new_constraint", "title": "mode",
+                         "payload": {"key": "mode", "value": "first"}, "confidence": 0.9,
+                         "evidence_refs": ["source-first"]},
+        )
+        coordinator.submit_discovery(
+            "scout-a", {"proposal_id": "second", "kind": "new_constraint", "title": "mode",
+                         "payload": {"key": "mode", "value": "second"}, "confidence": 0.9,
+                         "evidence_refs": ["source-second"]},
+        )
+        coordinator.review_proposal("first", "scout-b", approve=True, evidence_strength=0.95,
+                                    evidence_refs=["review-first"])
+        coordinator.review_proposal("second", "scout-b", approve=True, evidence_strength=0.95,
+                                    evidence_refs=["review-second"])
+        self.assertEqual(ledger.goal.constraints["mode"], "first")
+        self.assertEqual(coordinator.proposals["second"].status, "stale")
+
+    def test_invalid_parent_does_not_partially_create_domain(self):
+        ledger = self.make_ledger()
+        coordinator = self.make_coordinator(ledger)
+        coordinator.submit_discovery(
+            "scout-a", {"proposal_id": "bad-parent", "kind": "new_domain", "title": "Remote",
+                         "region_id": "missing", "payload": {"component_id": "remote"},
+                         "confidence": 0.9, "evidence_refs": ["source"]},
+        )
+        coordinator.review_proposal("bad-parent", "scout-b", approve=True, evidence_strength=0.95,
+                                    evidence_refs=["review"])
+        self.assertNotIn("remote", ledger.components)
+        self.assertEqual(coordinator.proposals["bad-parent"].status, "reviewing")
+
     def test_unbounded_swarm_does_not_claim_frontier_exhaustion(self):
         ledger = self.make_ledger(bounded=False)
         coordinator = self.make_coordinator(ledger)
@@ -315,9 +363,9 @@ class SwarmSearchTests(unittest.TestCase):
             return provider
         ledger, coord, engine = self.provider_engine({p: source(p) for p in "abc"})
         report = engine.run()
-        self.assertEqual(calls, ["a", "b", "c"])
+        self.assertEqual(calls, ["a", "b", "c", "a"])
         stats = coord.expansion_report()["root::a"]
-        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["errors"], 2)
         self.assertEqual(stats["consecutive_zero"], 0)
         self.assertFalse(stats["exhausted"])
         self.assertEqual(report.stop_reason, "expansion_routes_paused")

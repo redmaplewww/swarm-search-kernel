@@ -113,6 +113,7 @@ class Option:
             self.component_id,
             normal,
             canonical_json(self.vector),
+            self.parent_id,
             tuple(sorted(self.actions)),
             self.kind,
             self.bridge_to,
@@ -127,12 +128,32 @@ class Observation:
     notes: str = ""
     new_options: List[Option] = field(default_factory=list)
     connected_component: Optional[str] = None
+    evidence_refs: List[str] = field(default_factory=list)
     # Structured discoveries are proposals for the shared swarm map.  They are
     # intentionally kept as dictionaries at this boundary so adapters can
     # attach domain-specific payloads without coupling the core to one schema.
     discoveries: List[Dict[str, Any]] = field(default_factory=list)
+    obligation_evidence: Dict[str, List[str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        if type(self.success) is not bool:
+            raise TypeError("success must be a boolean")
+        if not isinstance(self.facts, list) or any(not isinstance(item, str) for item in self.facts):
+            raise TypeError("facts must be a list of strings")
+        if not isinstance(self.notes, str):
+            raise TypeError("notes must be a string")
+        if not isinstance(self.evidence_refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in self.evidence_refs):
+            raise TypeError("evidence_refs must be a list of non-empty strings")
+        if not isinstance(self.obligation_evidence, dict):
+            raise TypeError("obligation_evidence must be a mapping")
+        normalized_evidence: Dict[str, List[str]] = {}
+        for obligation, refs in self.obligation_evidence.items():
+            if not isinstance(obligation, str) or not obligation.strip():
+                raise ValueError("obligation_evidence keys must be non-empty strings")
+            if not isinstance(refs, list) or any(not isinstance(ref, str) or not ref.strip() for ref in refs):
+                raise ValueError("each obligation_evidence value must be a list of non-empty source references")
+            normalized_evidence[obligation] = sorted(set(refs))
+        self.obligation_evidence = normalized_evidence
         self.evidence_strength = ensure_finite("evidence_strength", self.evidence_strength, 0.0)
         if self.evidence_strength > 1.0:
             raise ValueError("evidence_strength must be <= 1")

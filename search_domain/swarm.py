@@ -148,6 +148,7 @@ class ExpansionStats:
     truncated: bool = False
     pause_reason: Optional[str] = None
     last_gain: int = 0
+    retry_after_error: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -169,6 +170,7 @@ class ExpansionStats:
             "truncated": self.truncated,
             "pause_reason": self.pause_reason,
             "last_gain": self.last_gain,
+            "retry_after_error": self.retry_after_error,
         }
 
 
@@ -347,6 +349,12 @@ class SwarmCoordinator:
         self.provider_stats: Dict[str, ExpansionStats] = {}
         self.provider_rotation: Dict[str, int] = {}
         self.expansion_history: List[Dict[str, Any]] = []
+        self._policy = {
+            "min_support": self.min_support,
+            "consensus_threshold": self.consensus_threshold,
+            "pheromone_decay": self.pheromone_decay,
+            "seed": seed,
+        }
         self.sync_regions()
         for agent in agents:
             self.register_agent(agent)
@@ -439,6 +447,7 @@ class SwarmCoordinator:
             stats.errors += 1
             stats.last_error = f"{type(exc).__name__}: {exc}"
             stats.last_gain = 0
+            stats.retry_after_error += 1
             self.expansion_history.append({
                 "region_id": region.region_id,
                 "provider_id": provider_id,
@@ -455,7 +464,9 @@ class SwarmCoordinator:
                 provider_id=provider_id,
                 error=stats.last_error,
             )
-            return provider_id, ExpansionBatch(cursor=cursor, notes=stats.last_error)
+            # A transport failure does not advance or pause the route. The
+            # next expansion attempt may retry the same cursor.
+            return provider_id, ExpansionBatch(cursor=cursor, paused=False, notes=stats.last_error)
         if not isinstance(batch, ExpansionBatch):
             raise TypeError("expansion provider must return ExpansionBatch")
         if batch.cursor is not None and batch.cursor.provider_id != provider_id:
@@ -476,7 +487,7 @@ class SwarmCoordinator:
         self.provider_cursors[key] = batch.cursor or SearchCursor(
             provider_id=provider_id,
             mode=cursor.mode,
-            offset=cursor.offset + len(batch.options),
+            offset=cursor.offset + max(len(batch.options), int(batch.examined)),
             token=cursor.token,
             query=cursor.query,
             metadata=dict(cursor.metadata),
@@ -530,9 +541,9 @@ class SwarmCoordinator:
         stats.last_gain = max(0, int(novel)) + max(0, int(new_discoveries))
         if self.expansion_history and self.expansion_history[-1].get("error"):
             # Transport failures provide no evidence about relevance or saturation.
-            stats.paused = True
-            stats.pause_reason = "provider_error"
-            self.expansion_history[-1].update({"paused": True, "yield_unknown": True})
+            stats.paused = False
+            stats.pause_reason = "retry_pending"
+            self.expansion_history[-1].update({"paused": False, "yield_unknown": True, "retryable": True})
             return
         if stats.truncated or stats.paused:
             self.expansion_history[-1].update({"truncated": stats.truncated, "paused": True,
@@ -639,10 +650,28 @@ class SwarmCoordinator:
         visits = self.visit_density.get(option.option_id, 0)
         novelty = self.novelty.get(option.option_id, 1.0 / (1.0 + visits))
         pheromone = self.pheromone.get(option.option_id, 0.0)
+        parent_pheromone = self.pheromone.get(option.parent_id, 0.0) if option.parent_id else 0.0
+        region = self._region(option.component_id)
+        goal_vector = self.ledger.goal.intent_vector
+        if goal_vector and option.vector:
+            shared = set(goal_vector) & set(option.vector)
+            alignment = sum(goal_vector[key] * option.vector[key] for key in shared)
+            norm_goal = math.sqrt(sum(value * value for value in goal_vector.values()))
+            norm_option = math.sqrt(sum(value * value for value in option.vector.values()))
+            alignment = alignment / max(1e-9, norm_goal * norm_option)
+        else:
+            alignment = 0.0
         gain = option.expected_gain * (0.5 + option.uncertainty)
         cost = max(0.1, option.cost * (1.0 + option.risk))
         exploration = agent.exploration_rate * novelty
-        return gain / cost + exploration + 0.15 * pheromone
+        role_bonus = {"scout": 0.20 * option.uncertainty, "bridge": 0.20 * float(option.kind == "bridge"),
+                      "auditor": 0.15 * float(bool(option.evidence_refs)), "forager": 0.10 * option.expected_gain}.get(agent.role, 0.0)
+        memory_penalty = 0.10 if option.title in agent.local_memory else 0.0
+        energy_penalty = max(0.0, option.cost - agent.energy)
+        boundary_bonus = 0.15 * region.unknown_boundary
+        return (gain / cost + exploration + 0.15 * (pheromone + parent_pheromone)
+                + 0.25 * alignment + role_bonus + boundary_bonus
+                - memory_penalty - energy_penalty)
 
     def choose_move(self, agent_id: str, options: Sequence[Option]) -> Optional[Option]:
         if not options:
@@ -815,6 +844,14 @@ class SwarmCoordinator:
         proposal = self.proposals[proposal_id]
         if proposal.status == "committed":
             return True
+        if proposal.goal_version != self.goal_version or proposal.domain_version != self.domain_version:
+            proposal.status = "stale"
+            self._emit("discovery_stale", proposal_id=proposal_id,
+                       proposal_goal_version=proposal.goal_version,
+                       current_goal_version=self.goal_version,
+                       proposal_domain_version=proposal.domain_version,
+                       current_domain_version=self.domain_version)
+            return False
         if proposal.support_count < self.min_support:
             return False
         if not proposal.reviewed_agents:
@@ -840,8 +877,10 @@ class SwarmCoordinator:
         payload = proposal.payload
         if kind in {"new_domain", "split_domain"}:
             region_id = str(payload.get("component_id") or stable_id("region", proposal.title))
+            parent_id = proposal.region_id or self.ledger.goal.root_component
+            if parent_id not in self.ledger.components:
+                return False
             if region_id not in self.ledger.components:
-                parent_id = proposal.region_id or self.ledger.goal.root_component
                 self.ledger.add_component(
                     DomainComponent(
                         component_id=region_id,
@@ -933,8 +972,19 @@ class SwarmCoordinator:
                 return False
             self.regions[left].add_neighbor(right)
             self.regions[right].add_neighbor(left)
-            self.ledger.edges.setdefault(left, set()).add(right)
-            self.ledger.edges.setdefault(right, set()).add(left)
+            bridge_id = str(payload.get("option_id") or stable_id("bridge", left, right, proposal.proposal_id))
+            if bridge_id not in self.ledger.options:
+                self.ledger.add_option(Option(
+                    option_id=bridge_id,
+                    component_id=left,
+                    title=f"verify bridge {left} -> {right}",
+                    bridge_to=right,
+                    kind="bridge",
+                    evidence_refs=list(proposal.evidence_refs) + list(proposal.review_evidence_refs),
+                    expected_gain=1.0,
+                    uncertainty=0.8,
+                ))
+                self.novelty[bridge_id] = 1.0
             self.domain_version += 1
             self.domain_history.append(
                 {"version": self.domain_version, "regions": {key: value.to_dict() for key, value in self.regions.items()}}
@@ -994,6 +1044,8 @@ class SwarmCoordinator:
             "provider_stats": {key: value.to_dict() for key, value in self.provider_stats.items()},
             "provider_rotation": dict(self.provider_rotation),
             "expansion_history": list(self.expansion_history),
+            "policy": dict(self._policy),
+            "rng_state": self.rng.getstate(),
         }
 
     def save(self, path: Path) -> None:
@@ -1004,7 +1056,14 @@ class SwarmCoordinator:
     def load(cls, path: Path, ledger: SearchLedger) -> "SwarmCoordinator":
         """Restore coordinator state against an already restored ledger."""
         raw = json.loads(path.read_text(encoding="utf-8"))
-        coordinator = cls(ledger)
+        policy = dict(raw.get("policy", {}))
+        coordinator = cls(
+            ledger,
+            min_support=int(policy.get("min_support", 2)),
+            consensus_threshold=float(policy.get("consensus_threshold", 0.70)),
+            pheromone_decay=float(policy.get("pheromone_decay", 0.92)),
+            seed=int(policy.get("seed", 0)),
+        )
         coordinator.goal_version = int(raw.get("goal_version", 1))
         coordinator.domain_version = int(raw.get("domain_version", 1))
         coordinator.regions = {
@@ -1039,6 +1098,10 @@ class SwarmCoordinator:
             str(key): int(value) for key, value in raw.get("provider_rotation", {}).items()
         }
         coordinator.expansion_history = list(raw.get("expansion_history", []))
+        if raw.get("rng_state"):
+            def as_tuple(value: Any) -> Any:
+                return tuple(as_tuple(item) for item in value) if isinstance(value, list) else value
+            coordinator.rng.setstate(as_tuple(raw["rng_state"]))
         return coordinator
 
 
@@ -1065,13 +1128,14 @@ class SwarmSearchEngine:
         provider_map: Optional[ProviderMap] = None,
         max_expansions: int = 1000,
         zero_yield_patience: int = 3,
+        error_retry_limit: int = 1,
         expansion_only: bool = False,
         max_rounds: int = 100,
         max_steps: int = 1000,
     ) -> None:
         if max_rounds <= 0 or max_steps <= 0:
             raise ValueError("max_rounds and max_steps must be positive")
-        if max_expansions <= 0 or zero_yield_patience <= 0:
+        if max_expansions <= 0 or zero_yield_patience <= 0 or error_retry_limit < 0:
             raise ValueError("expansion budget and patience must be positive")
         if not coordinator.agents:
             raise ValueError("SwarmSearchEngine requires at least one agent")
@@ -1092,6 +1156,7 @@ class SwarmSearchEngine:
         self.steps = 0
         self.max_expansions = max_expansions
         self.zero_yield_patience = zero_yield_patience
+        self.error_retry_limit = error_retry_limit
         self.expansion_only = bool(expansion_only)
         self.expansions = 0
 
@@ -1100,7 +1165,12 @@ class SwarmSearchEngine:
         if generator is None or component.exhausted:
             return
         width = max(1, int(2.0 * (component.visits + 1) ** 0.5))
-        batch = generator(component, component.generated_cursor, width)
+        try:
+            batch = generator(component, component.generated_cursor, width)
+        except Exception:
+            # A generator failure does not prove the component is exhausted;
+            # keep it open for a later retry.
+            return
         component.generated_cursor += len(batch.options)
         component.exhausted = batch.exhausted
         for option in batch.options:
@@ -1158,12 +1228,20 @@ class SwarmSearchEngine:
                 new_discoveries=len(set(self.coordinator.proposals) - proposals_before),
                 zero_yield_patience=self.zero_yield_patience,
             )
+            stats = self.coordinator.provider_stats[self.coordinator._provider_key(region.region_id, provider_id)]
+            if stats.errors > self.error_retry_limit and stats.last_error:
+                stats.paused = True
+                stats.pause_reason = "retry_limit"
             return
         options: Sequence[Option]
         if self.boundary_generator is None:
             options = [self.coordinator.spawn_boundary_probe(agent.agent_id, region.region_id)]
         else:
-            options = self.boundary_generator(agent, region, self.coordinator)
+            try:
+                options = self.boundary_generator(agent, region, self.coordinator)
+            except Exception as exc:
+                agent.remember(f"boundary_generator_error: {type(exc).__name__}")
+                options = []
             for option in options:
                 if self.ledger.add_option(option):
                     self.coordinator.novelty[option.option_id] = 1.0
@@ -1225,9 +1303,16 @@ class SwarmSearchEngine:
                 and agent.agent_id not in proposal.challenging_agents
             ]
             for reviewer in reviewers:
-                result = self.proposal_reviewer(
-                    proposal, reviewer, self.ledger.goal
-                )
+                try:
+                    result = self.proposal_reviewer(proposal, reviewer, self.ledger.goal)
+                except Exception as exc:
+                    self.coordinator._emit(
+                        "discovery_review_error",
+                        proposal_id=proposal.proposal_id,
+                        reviewer_id=reviewer.agent_id,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    continue
                 if len(result) != 4:
                     self.coordinator._emit("discovery_review_skipped", proposal_id=proposal.proposal_id,
                                            reviewer_id=reviewer.agent_id, reason="review evidence_refs missing")
@@ -1270,7 +1355,13 @@ class SwarmSearchEngine:
                     continue
                 self.ledger.status[option.option_id] = OptionStatus.SCHEDULED.value
                 self.coordinator.move(agent.agent_id, option)
-                observation = self.executor(option, self.ledger.goal)
+                try:
+                    observation = self.executor(option, self.ledger.goal)
+                    if not isinstance(observation, Observation):
+                        raise TypeError("executor must return Observation")
+                except Exception as exc:
+                    observation = Observation(False, [], 0.0,
+                                              f"executor_error: {type(exc).__name__}: {exc}")
                 self._ingest_observation_options(agent, observation)
                 self.ledger.record(option, observation, self.verifier)
                 self.coordinator.observe(agent.agent_id, observation)

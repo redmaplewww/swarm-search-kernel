@@ -43,17 +43,27 @@ class SearchLedger:
 
     def record(self, option: Option, observation: Observation, verifier: EvidenceVerifier) -> dict[str, Any]:
         result = verifier.verify(self.goal, observation)
+        target = observation.connected_component or option.bridge_to
+        bridge_verified = bool(
+            option.kind == "bridge"
+            and observation.success
+            and observation.evidence_strength >= self.goal.evidence_threshold
+            and target
+            and target in self.components
+        )
         self.observations[option.option_id] = observation
-        self.status[option.option_id] = OptionStatus.VERIFIED.value if result.passed else (
+        self.status[option.option_id] = OptionStatus.VERIFIED.value if (result.passed or bridge_verified) else (
             OptionStatus.REJECTED.value if observation.success else OptionStatus.BLOCKED.value
         )
         component = self.components[option.component_id]
         component.visits += 1
         component.reward_sum += result.coverage * observation.evidence_strength
         for obligation in result.matched_obligations:
-            self.obligation_evidence[obligation].append(option.option_id)
-        target = observation.connected_component or option.bridge_to
-        if result.passed and target and target in self.components:
+            refs = observation.obligation_evidence.get(obligation, [])
+            evidence_id = option.option_id if not refs else f"{option.option_id}:{'|'.join(refs)}"
+            if evidence_id not in self.obligation_evidence[obligation]:
+                self.obligation_evidence[obligation].append(evidence_id)
+        if bridge_verified:
             self.edges[option.component_id].add(target)
             self.edges[target].add(option.component_id)
         event = {

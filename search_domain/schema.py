@@ -52,7 +52,9 @@ OBSERVATION_OUTPUT_SCHEMA: dict[str, Any] = {
         "notes": {"type": "string"},
         "new_options": {"type": "array", "items": OPTION_INPUT_SCHEMA},
         "connected_component": {"type": ["string", "null"]},
+        "evidence_refs": {"type": "array", "items": {"type": "string"}},
         "discoveries": {"type": "array", "items": {"type": "object"}},
+        "obligation_evidence": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
     },
 }
 
@@ -154,7 +156,8 @@ REPORT_OUTPUT_SCHEMA: dict[str, Any] = {
     "properties": {
         "goal_id": {"type": "string"},
         "goal_vector": {"type": "object", "additionalProperties": {"type": "number"}},
-        "stop_reason": {"enum": ["all_obligations_verified", "frontier_exhausted", "budget_exhausted"]},
+        "stop_reason": {"enum": ["all_obligations_verified", "frontier_exhausted", "budget_exhausted",
+                                    "expansion_routes_paused", "expansion_routes_exhausted", "expansion_budget_exhausted"]},
         "steps": {"type": "integer", "minimum": 0},
         "obligations": {"type": "object"},
         "coverage": {"type": "number", "minimum": 0, "maximum": 1},
@@ -186,5 +189,7 @@ def parse_option(payload: Mapping[str, Any]) -> Option:
 def parse_observation(payload: Mapping[str, Any]) -> Observation:
     validate_required_keys(payload, OBSERVATION_OUTPUT_SCHEMA)
     value = dict(payload)
+    if type(value.get("success")) is not bool:
+        raise TypeError("success must be a boolean")
     value["new_options"] = [parse_option(item) for item in value.get("new_options", [])]
     return Observation(**value)

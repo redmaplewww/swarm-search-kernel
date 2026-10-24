@@ -132,6 +132,20 @@ class AgentSearchTests(unittest.TestCase):
         self.assertEqual(observation.new_options[0].option_id, "a-1")
         self.assertEqual(observation.discoveries[0]["kind"], "new_domain")
 
+    def test_json_contract_rejects_string_boolean(self):
+        with self.assertRaises(TypeError):
+            from search_domain import parse_observation
+            parse_observation({"success": "false", "facts": [], "evidence_strength": 0.9})
+
+    def test_contradictory_fact_does_not_cover_obligation(self):
+        goal = vectorize_goal("verify", ["pressure is positive"], {}, root_component="a")
+        ledger = SearchLedger(goal, [DomainComponent("a", "A")])
+        option = Option("a-1", "a", "check")
+        ledger.add_option(option)
+        event = ledger.record(option, Observation(True, ["pressure is positive: false"], 0.95), EvidenceVerifier())
+        self.assertEqual(event["status"], "rejected")
+        self.assertEqual(event["coverage"], 0.0)
+
     def test_config_and_event_sink(self):
         goal = self.make_goal()
         ledger = SearchLedger(goal, [DomainComponent("a", "A")])

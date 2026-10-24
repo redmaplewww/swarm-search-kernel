@@ -11,6 +11,8 @@
 - 对新领域、新义务、约束、搜索策略和桥接关系进行提案、独立复核、共识提交与版本记录。
 - 可恢复的搜索账本、协调器检查点、事件流和完整性相关统计。
 - 明确区分候选池耗尽、预算耗尽、Provider 截断和来源确认耗尽。
+- 严格布尔输入与义务证据校验、版本化提案冲突保护，以及桥接先执行后连通。
+- 检查点恢复共识策略和随机状态；Provider 传输错误执行有限重试。
 
 ## 安装
 
@@ -57,7 +59,7 @@ coordinator = SwarmCoordinator(
 # Register domain-specific generators, providers, and an executor before running.
 ```
 
-完整输入输出结构、多 Agent 发现协议和 Provider 接口见 [接口规范](INTERFACE_SPEC.md)。
+完整输入输出结构、多 Agent 发现协议和 Provider 接口见 [接口规范](INTERFACE_SPEC.md)。领域集成应提供自定义 verifier，以处理来源独立性、否定事实、单位和具体领域语义。
 
 ## 开放搜索边界
 
