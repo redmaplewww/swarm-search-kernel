@@ -12,4 +12,4 @@ dependencies = []
 
 [tool.setuptools]
 packages = ["search_domain"]
-py-modules = ["agent_search"]
+py-modules = ["agent_search", "agent_strategy_search"]

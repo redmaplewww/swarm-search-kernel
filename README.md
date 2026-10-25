@@ -77,3 +77,4 @@ python -m search_domain.cli --demo
 - [接口规范](INTERFACE_SPEC.md)：输入、输出、Provider、发现提案与检查点格式。
 - [搜索设计](AGENT_SEARCH_DESIGN.md)：动态搜索域、个体与群体状态、遍历策略。
 - [实现审查](SWARM_SEARCH_REVIEW.md)：行为边界、完整性判据与已知限制。
+- [WENO 策略搜索实验](WENO_STRATEGY_SEARCH_REPORT.md)：使用 Agent 策略层运行真实数值实验并分析精度限制因素。
