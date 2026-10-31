@@ -134,6 +134,7 @@ class Observation:
     # attach domain-specific payloads without coupling the core to one schema.
     discoveries: List[Dict[str, Any]] = field(default_factory=list)
     obligation_evidence: Dict[str, List[str]] = field(default_factory=dict)
+    independent_group: Optional[str] = None
 
     def __post_init__(self) -> None:
         if type(self.success) is not bool:
@@ -146,6 +147,8 @@ class Observation:
             raise TypeError("evidence_refs must be a list of non-empty strings")
         if not isinstance(self.obligation_evidence, dict):
             raise TypeError("obligation_evidence must be a mapping")
+        if self.independent_group is not None and not str(self.independent_group).strip():
+            raise ValueError("independent_group must be non-empty when provided")
         normalized_evidence: Dict[str, List[str]] = {}
         for obligation, refs in self.obligation_evidence.items():
             if not isinstance(obligation, str) or not obligation.strip():

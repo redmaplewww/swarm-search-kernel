@@ -55,6 +55,7 @@ OBSERVATION_OUTPUT_SCHEMA: dict[str, Any] = {
         "evidence_refs": {"type": "array", "items": {"type": "string"}},
         "discoveries": {"type": "array", "items": {"type": "object"}},
         "obligation_evidence": {"type": "object", "additionalProperties": {"type": "array", "items": {"type": "string"}}},
+        "independent_group": {"type": ["string", "null"]},
     },
 }
 
@@ -71,6 +72,12 @@ DISCOVERY_INPUT_SCHEMA: dict[str, Any] = {
                 "obligation_refinement",
                 "new_constraint",
                 "new_search_strategy",
+                "new_strategy_grammar",
+                "new_dimension",
+                "new_operator",
+                "new_candidate_provider",
+                "new_evaluator",
+                "new_validity_rule",
                 "new_alias",
                 "new_bridge",
                 "new_option",
@@ -111,6 +118,8 @@ EXPANSION_BATCH_SCHEMA: dict[str, Any] = {
         "duplicates": {"type": "integer", "minimum": 0},
         "truncated": {"type": "boolean"},
         "paused": {"type": "boolean"},
+        "progress": {"type": "boolean"},
+        "request_cost": {"type": "integer", "minimum": 0},
         "evidence_refs": {"type": "array", "items": {"type": "string"}},
         "notes": {"type": "string"},
     },
@@ -131,8 +140,11 @@ SWARM_REPORT_SCHEMA: dict[str, Any] = {
     "properties": {
         "goal_id": {"type": "string"},
         "stop_reason": {
-            "enum": ["all_obligations_verified", "frontier_exhausted", "budget_exhausted",
-                     "expansion_routes_paused", "expansion_routes_exhausted", "expansion_budget_exhausted"]
+            "enum": ["all_obligations_verified", "frontier_exhausted", "frontier_exhausted_under_current_grammar",
+                     "plateau_under_current_grammar", "budget_exhausted", "execution_budget_exhausted",
+                     "review_budget_exhausted", "request_budget_exhausted", "expansion_routes_paused",
+                     "expansion_routes_exhausted", "expansion_budget_exhausted", "pending_proposals",
+                     "unconnected_regions", "external_termination"]
         },
         "rounds": {"type": "integer", "minimum": 0},
         "steps": {"type": "integer", "minimum": 0},
@@ -147,6 +159,10 @@ SWARM_REPORT_SCHEMA: dict[str, Any] = {
         "pheromone_nodes": {"type": "integer", "minimum": 0},
         "visited_nodes": {"type": "integer", "minimum": 0},
         "expansion_stats": {"type": "object", "additionalProperties": {"type": "object"}},
+        "evidence_stats": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}},
+        "fairness": {"type": "object"},
+        "relative_completeness": {"type": "object"},
+        "budget": {"type": "object"},
     },
 }
 
@@ -156,8 +172,11 @@ REPORT_OUTPUT_SCHEMA: dict[str, Any] = {
     "properties": {
         "goal_id": {"type": "string"},
         "goal_vector": {"type": "object", "additionalProperties": {"type": "number"}},
-        "stop_reason": {"enum": ["all_obligations_verified", "frontier_exhausted", "budget_exhausted",
-                                    "expansion_routes_paused", "expansion_routes_exhausted", "expansion_budget_exhausted"]},
+        "stop_reason": {"enum": ["all_obligations_verified", "frontier_exhausted", "frontier_exhausted_under_current_grammar",
+                                    "plateau_under_current_grammar", "budget_exhausted", "execution_budget_exhausted",
+                                    "review_budget_exhausted", "request_budget_exhausted", "expansion_routes_paused",
+                                    "expansion_routes_exhausted", "expansion_budget_exhausted", "pending_proposals",
+                                    "unconnected_regions", "external_termination"]},
         "steps": {"type": "integer", "minimum": 0},
         "obligations": {"type": "object"},
         "coverage": {"type": "number", "minimum": 0, "maximum": 1},

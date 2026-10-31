@@ -16,7 +16,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
+from .interfaces import EventSink
+from .budget import BudgetMeter, BudgetPolicy
 from .ledger import SearchLedger
+from .grammar import (
+    CapabilityRegistry,
+    DimensionSpec,
+    GrammarRegistry,
+    OperatorSpec,
+    StrategyGrammar,
+)
 from .models import (
     CandidateBatch,
     DomainComponent,
@@ -122,6 +131,11 @@ class ExpansionBatch:
     duplicates: int = 0
     truncated: bool = False
     paused: bool = False
+    # ``progress`` means the provider advanced its cursor/page even when the
+    # batch yielded no novel options.  Open-world providers must not be paused
+    # merely because one page was all duplicates or low-value results.
+    progress: bool = False
+    request_cost: int = 1
     evidence_refs: List[str] = field(default_factory=list)
     notes: str = ""
 
@@ -149,6 +163,8 @@ class ExpansionStats:
     pause_reason: Optional[str] = None
     last_gain: int = 0
     retry_after_error: int = 0
+    requests: int = 0
+    starvation_rounds: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -171,6 +187,8 @@ class ExpansionStats:
             "pause_reason": self.pause_reason,
             "last_gain": self.last_gain,
             "retry_after_error": self.retry_after_error,
+            "requests": self.requests,
+            "starvation_rounds": self.starvation_rounds,
         }
 
 
@@ -285,6 +303,10 @@ class SwarmReport:
     pheromone_nodes: int
     visited_nodes: int
     expansion_stats: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    evidence_stats: Dict[str, int] = field(default_factory=dict)
+    fairness: Dict[str, Any] = field(default_factory=dict)
+    relative_completeness: Dict[str, Any] = field(default_factory=dict)
+    budget: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -303,6 +325,10 @@ class SwarmReport:
             "pheromone_nodes": self.pheromone_nodes,
             "visited_nodes": self.visited_nodes,
             "expansion_stats": self.expansion_stats,
+            "evidence_stats": self.evidence_stats,
+            "fairness": self.fairness,
+            "relative_completeness": self.relative_completeness,
+            "budget": self.budget,
         }
 
 
@@ -314,10 +340,13 @@ class SwarmCoordinator:
         ledger: SearchLedger,
         agents: Iterable[AgentState] = (),
         *,
+        grammar: Optional[StrategyGrammar] = None,
+        capabilities: Optional[CapabilityRegistry] = None,
         min_support: int = 2,
         consensus_threshold: float = 0.70,
         pheromone_decay: float = 0.92,
         seed: int = 0,
+        budget_policy: Optional[BudgetPolicy] = None,
     ) -> None:
         if min_support <= 0:
             raise ValueError("min_support must be positive")
@@ -344,10 +373,14 @@ class SwarmCoordinator:
         ]
         self.domain_history: List[Dict[str, Any]] = []
         self.providers: Dict[str, ExpansionProvider] = {}
+        self.evaluators: Dict[str, Callable[..., Any]] = {}
+        self.capabilities = capabilities or CapabilityRegistry()
+        self.grammar_registry = GrammarRegistry(grammar) if grammar is not None else None
         self.region_providers: Dict[str, List[str]] = {}
         self.provider_cursors: Dict[str, SearchCursor] = {}
         self.provider_stats: Dict[str, ExpansionStats] = {}
         self.provider_rotation: Dict[str, int] = {}
+        self._provider_round_attempts: Dict[str, set[str]] = {}
         self.expansion_history: List[Dict[str, Any]] = []
         self._policy = {
             "min_support": self.min_support,
@@ -355,6 +388,7 @@ class SwarmCoordinator:
             "pheromone_decay": self.pheromone_decay,
             "seed": seed,
         }
+        self.budget = BudgetMeter(budget_policy or BudgetPolicy())
         self.sync_regions()
         for agent in agents:
             self.register_agent(agent)
@@ -382,6 +416,13 @@ class SwarmCoordinator:
         self._emit("agent_registered", agent_id=agent.agent_id, role=agent.role)
         return agent
 
+    def consume_request(self, count: int = 1) -> bool:
+        """Consume external request budget from an adapter or provider."""
+        return self.budget.consume_request(count)
+
+    def consume_review(self, count: int = 1) -> bool:
+        return self.budget.consume_review(count)
+
     def register_provider(self, provider_id: str, provider: ExpansionProvider) -> None:
         """Register a reusable open-world expansion provider."""
         provider_id = str(provider_id).strip()
@@ -390,6 +431,14 @@ class SwarmCoordinator:
         if not callable(provider):
             raise TypeError("provider must be callable")
         self.providers[provider_id] = provider
+
+    def register_provider_factory(self, capability_id: str, factory: Callable[..., Any]) -> None:
+        """Register a trusted factory that can be activated by a committed proposal."""
+        self.capabilities.register_provider_factory(capability_id, factory)
+
+    def register_evaluator_factory(self, capability_id: str, factory: Callable[..., Any]) -> None:
+        """Register a trusted evaluator capability for domain adapters."""
+        self.capabilities.register_evaluator_factory(capability_id, factory)
 
     def resume_provider(self, region_id: str, provider_id: str) -> None:
         """Explicitly reopen a low-yield route without discarding its cursor."""
@@ -409,6 +458,10 @@ class SwarmCoordinator:
     def _provider_key(self, region_id: str, provider_id: str) -> str:
         return f"{region_id}::{provider_id}"
 
+    def begin_provider_round(self) -> None:
+        """Reset per-round route coverage before agents request expansions."""
+        self._provider_round_attempts.clear()
+
     def _provider_candidates(self, region_id: str) -> List[str]:
         return [
             provider_id
@@ -418,14 +471,42 @@ class SwarmCoordinator:
             and not self.provider_stats[self._provider_key(region_id, provider_id)].paused
         ]
 
+    def _provider_allocation_weights(
+        self,
+        region_id: str,
+        provider_ids: List[str],
+    ) -> Dict[str, float]:
+        if not provider_ids:
+            return {}
+        rates = {}
+        for provider_id in provider_ids:
+            stats = self.provider_stats.get(
+                self._provider_key(region_id, provider_id), ExpansionStats()
+            )
+            gain = stats.novel + stats.new_discoveries
+            # A small prior keeps new routes eligible while smoothing noisy early results.
+            rates[provider_id] = (gain + 1.0) / (stats.attempts + 5.0)
+        mean_rate = sum(rates.values()) / len(rates)
+        return {
+            provider_id: max(
+                0.9,
+                min(1.1, 1.0 + 0.1 * (rate / max(mean_rate, 1e-12) - 1.0)),
+            )
+            for provider_id, rate in rates.items()
+        }
+
     def _choose_provider(self, region_id: str) -> Optional[str]:
         candidates = self._provider_candidates(region_id)
         if not candidates:
             return None
-        # Least-attempt scheduling prevents a productive source from starving
-        # unexplored strategies. Cursors are retained when switching sources.
-        return min(candidates, key=lambda provider_id: (
-            self.provider_stats[self._provider_key(region_id, provider_id)].attempts,
+        served_this_round = self._provider_round_attempts.setdefault(region_id, set())
+        unserved = [provider_id for provider_id in candidates if provider_id not in served_this_round]
+        pool = unserved or candidates
+        weights = self._provider_allocation_weights(region_id, candidates)
+        return min(pool, key=lambda provider_id: (
+            self.provider_stats[self._provider_key(region_id, provider_id)].attempts
+            / weights[provider_id],
+            -self.provider_stats[self._provider_key(region_id, provider_id)].starvation_rounds,
             self.provider_stats[self._provider_key(region_id, provider_id)].consecutive_zero,
             candidates.index(provider_id),
         ))
@@ -437,9 +518,31 @@ class SwarmCoordinator:
         provider_id = self._choose_provider(region.region_id)
         if provider_id is None:
             return None
+        self._provider_round_attempts.setdefault(region.region_id, set()).add(provider_id)
         key = self._provider_key(region.region_id, provider_id)
         cursor = self.provider_cursors.setdefault(key, SearchCursor(provider_id=provider_id))
         stats = self.provider_stats.setdefault(key, ExpansionStats())
+        if not self.budget.consume_request(1):
+            stats.paused = True
+            stats.pause_reason = "request_budget_exhausted"
+            self.expansion_history.append({
+                "region_id": region.region_id,
+                "provider_id": provider_id,
+                "mode": cursor.mode,
+                "produced": 0,
+                "discoveries": 0,
+                "exhausted": False,
+                "paused": True,
+                "pause_reason": "request_budget_exhausted",
+            })
+            return provider_id, ExpansionBatch(
+                cursor=cursor,
+                paused=True,
+                progress=False,
+                request_cost=0,
+                notes="request budget exhausted",
+            )
+        stats.requests += 1
         try:
             batch = self.providers[provider_id](region, cursor, agent, self)
         except Exception as exc:
@@ -533,6 +636,7 @@ class SwarmCoordinator:
         duplicates: int,
         new_discoveries: int = 0,
         zero_yield_patience: int = 3,
+        progress: bool = False,
     ) -> None:
         stats = self.provider_stats.setdefault(self._provider_key(region_id, provider_id), ExpansionStats())
         stats.novel += max(0, int(novel))
@@ -549,8 +653,13 @@ class SwarmCoordinator:
             self.expansion_history[-1].update({"truncated": stats.truncated, "paused": True,
                                                "pause_reason": stats.pause_reason})
             return
-        stats.consecutive_zero = stats.consecutive_zero + 1 if stats.last_gain == 0 else 0
-        stats.blocked += int(stats.last_gain == 0)
+        if progress and stats.last_gain == 0:
+            # The route advanced (for example to the next page/query), so a
+            # zero-novel page is not evidence that the open world is exhausted.
+            stats.consecutive_zero = 0
+        else:
+            stats.consecutive_zero = stats.consecutive_zero + 1 if stats.last_gain == 0 else 0
+            stats.blocked += int(stats.last_gain == 0)
         stats.paused = stats.consecutive_zero >= zero_yield_patience
         stats.pause_reason = "zero_yield" if stats.paused else None
         if self.expansion_history:
@@ -570,6 +679,99 @@ class SwarmCoordinator:
             item["cursor"] = cursor.to_dict() if cursor else None
             result[key] = item
         return result
+
+    def fairness_report(self) -> Dict[str, Any]:
+        """Return route and region deficits for the current run window."""
+        routes: Dict[str, Dict[str, Any]] = {}
+        for region_id, provider_ids in self.region_providers.items():
+            active_ids = self._provider_candidates(region_id)
+            weights = self._provider_allocation_weights(region_id, active_ids)
+            attempts = {
+                provider_id: self.provider_stats.get(
+                    self._provider_key(region_id, provider_id), ExpansionStats()
+                ).attempts
+                for provider_id in provider_ids
+            }
+            maximum = max(attempts.values(), default=0)
+            for provider_id, count in attempts.items():
+                key = self._provider_key(region_id, provider_id)
+                stats = self.provider_stats.get(key, ExpansionStats())
+                routes[key] = {
+                    "attempts": count,
+                    "fairness_deficit": maximum - count,
+                    "active": provider_id in self.providers and not stats.exhausted and not stats.paused,
+                    "starvation_rounds": stats.starvation_rounds,
+                    "yield_per_attempt": round(
+                        (stats.novel + stats.new_discoveries) / max(1, stats.attempts), 4
+                    ),
+                    "allocation_weight": round(weights.get(provider_id, 1.0), 4),
+                }
+        region_attempts = {
+            region_id: sum(
+                self.provider_stats.get(self._provider_key(region_id, provider_id), ExpansionStats()).attempts
+                for provider_id in provider_ids
+            )
+            for region_id, provider_ids in self.region_providers.items()
+        }
+        maximum_region = max(region_attempts.values(), default=0)
+        minimum_route_quota_met = all(
+            item["attempts"] > 0 or not item["active"]
+            for item in routes.values()
+        )
+        minimum_region_quota_met = all(count > 0 for count in region_attempts.values())
+        return {
+            "window": self.budget.policy.fairness_window,
+            "max_starvation_rounds": self.budget.policy.max_starvation_rounds,
+            "routes": routes,
+            "regions": {
+                region_id: {
+                    "attempts": count,
+                    "fairness_deficit": maximum_region - count,
+                }
+                for region_id, count in region_attempts.items()
+            },
+            "minimum_route_quota_met": minimum_route_quota_met,
+            "minimum_region_quota_met": minimum_region_quota_met,
+        }
+
+    def update_starvation_rounds(self, attempts_before: Mapping[str, int]) -> None:
+        """Advance fairness counters once per scheduler round."""
+        for key, stats in self.provider_stats.items():
+            if stats.exhausted or stats.paused:
+                stats.starvation_rounds = 0
+                continue
+            if stats.attempts == int(attempts_before.get(key, stats.attempts)):
+                stats.starvation_rounds += 1
+            else:
+                stats.starvation_rounds = 0
+
+    def relative_completeness_report(self) -> Dict[str, Any]:
+        """Report measurable search-prefix coverage without claiming global completeness."""
+        stats = self.expansion_report()
+        examined = sum(item.get("examined", 0) for item in stats.values())
+        novel = sum(item.get("novel", 0) for item in stats.values())
+        discoveries = sum(item.get("new_discoveries", 0) for item in stats.values())
+        attempts = sum(item.get("attempts", 0) for item in stats.values())
+        pending = sum(
+            proposal.status in {"proposed", "reviewing"}
+            for proposal in self.proposals.values()
+        )
+        unknown_boundary_mass = sum(max(0.0, region.unknown_boundary) for region in self.regions.values())
+        reachable = self.ledger.reachable_components()
+        return {
+            "claim": "budgeted_prefix_only",
+            "provider_attempts": attempts,
+            "examined_rows": examined,
+            "novel_sources": novel,
+            "new_discoveries": discoveries,
+            "novelty_per_examined": novel / max(1, examined),
+            "unknown_boundary_mass": unknown_boundary_mass,
+            "region_count": len(self.regions),
+            "reachable_region_count": len(reachable),
+            "unconnected_region_count": len(set(self.regions) - reachable),
+            "pending_proposals": pending,
+            "grammar_version": self.grammar_registry.current.version if self.grammar_registry else None,
+        }
 
     def _emit(self, kind: str, **payload: Any) -> Dict[str, Any]:
         event = {
@@ -844,7 +1046,16 @@ class SwarmCoordinator:
         proposal = self.proposals[proposal_id]
         if proposal.status == "committed":
             return True
-        if proposal.goal_version != self.goal_version or proposal.domain_version != self.domain_version:
+        # A batch may contain several independent provider/evaluator proposals.
+        # Activating the first provider updates domain_version, but that must
+        # not invalidate its siblings: their payloads were already reviewed
+        # against the same goal and grammar.  Grammar/domain proposals remain
+        # strict because they can change the meaning of later proposals.
+        domain_version_mismatch = proposal.domain_version != self.domain_version
+        sibling_capability = proposal.kind in {"new_candidate_provider", "new_evaluator"}
+        if proposal.goal_version != self.goal_version or (
+            domain_version_mismatch and not sibling_capability
+        ):
             proposal.status = "stale"
             self._emit("discovery_stale", proposal_id=proposal_id,
                        proposal_goal_version=proposal.goal_version,
@@ -875,6 +1086,106 @@ class SwarmCoordinator:
     def _apply_proposal(self, proposal: DiscoveryProposal) -> bool:
         kind = proposal.kind
         payload = proposal.payload
+        if kind in {"new_strategy_grammar", "new_dimension", "new_operator"}:
+            if self.grammar_registry is None:
+                return False
+            current = self.grammar_registry.current
+            parent_version = int(payload.get("parent_grammar_version", current.version))
+            if parent_version != current.version:
+                return False
+            if kind == "new_strategy_grammar":
+                raw = payload.get("grammar")
+                if raw:
+                    grammar = StrategyGrammar.from_dict(raw)
+                else:
+                    grammar = current.extend(
+                        dimensions=tuple(
+                            DimensionSpec(**item) for item in payload.get("dimensions", [])
+                        ),
+                        operators=tuple(
+                            OperatorSpec(**item) for item in payload.get("operators", [])
+                        ),
+                        validity_rules=tuple(payload.get("validity_rules", [])),
+                        metadata=payload.get("metadata"),
+                    )
+            else:
+                grammar = current.extend(
+                    dimensions=(DimensionSpec(**dict(payload["dimension"])),)
+                    if kind == "new_dimension" and payload.get("dimension") else (),
+                    operators=(OperatorSpec(**dict(payload["operator"])),)
+                    if kind == "new_operator" and payload.get("operator") else (),
+                    validity_rules=tuple(payload.get("validity_rules", [])),
+                )
+            self.grammar_registry.apply(grammar)
+            self.domain_version += 1
+            self.domain_history.append({
+                "version": self.domain_version,
+                "grammar": grammar.to_dict(),
+                "regions": {key: value.to_dict() for key, value in self.regions.items()},
+            })
+            self._emit("grammar_updated", grammar_version=grammar.version, proposal_id=proposal.proposal_id)
+            return True
+        if kind == "new_candidate_provider":
+            if self.grammar_registry is None:
+                return False
+            capability_id = str(payload.get("provider_factory") or "").strip()
+            provider_id = str(payload.get("provider_id") or "").strip()
+            region_id = str(payload.get("region_id") or proposal.region_id or self.ledger.goal.root_component)
+            if not capability_id or not provider_id or region_id not in self.regions:
+                return False
+            if provider_id not in self.providers:
+                try:
+                    provider = self.capabilities.build_provider(
+                        capability_id, self.grammar_registry.current, payload
+                    )
+                except Exception as exc:
+                    self._emit(
+                        "capability_activation_failed",
+                        proposal_id=proposal.proposal_id,
+                        capability_id=capability_id,
+                        error=f"{type(exc).__name__}: {exc}",
+                    )
+                    return False
+                self.register_provider(provider_id, provider)
+            before = list(self.region_providers.get(region_id, []))
+            self.attach_provider(region_id, provider_id)
+            changed = before != self.region_providers.get(region_id, [])
+            if changed:
+                self.domain_version += 1
+                self.domain_history.append({
+                    "version": self.domain_version,
+                    "grammar": self.grammar_registry.current.to_dict(),
+                    "regions": {key: value.to_dict() for key, value in self.regions.items()},
+                    "region_providers": {key: list(value) for key, value in self.region_providers.items()},
+                })
+            return True
+        if kind == "new_evaluator":
+            if self.grammar_registry is None:
+                return False
+            capability_id = str(payload.get("evaluator_factory") or "").strip()
+            evaluator_id = str(payload.get("evaluator_id") or "").strip()
+            if not capability_id or not evaluator_id:
+                return False
+            try:
+                evaluator = self.capabilities.build_evaluator(
+                    capability_id, self.grammar_registry.current, payload
+                )
+            except Exception as exc:
+                self._emit(
+                    "capability_activation_failed",
+                    proposal_id=proposal.proposal_id,
+                    capability_id=capability_id,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                return False
+            self.evaluators[evaluator_id] = evaluator
+            self.domain_version += 1
+            self.domain_history.append({
+                "version": self.domain_version,
+                "grammar": self.grammar_registry.current.to_dict(),
+                "evaluator_id": evaluator_id,
+            })
+            return True
         if kind in {"new_domain", "split_domain"}:
             region_id = str(payload.get("component_id") or stable_id("region", proposal.title))
             parent_id = proposal.region_id or self.ledger.goal.root_component
@@ -1044,7 +1355,11 @@ class SwarmCoordinator:
             "provider_stats": {key: value.to_dict() for key, value in self.provider_stats.items()},
             "provider_rotation": dict(self.provider_rotation),
             "expansion_history": list(self.expansion_history),
+            "grammar": self.grammar_registry.to_dict() if self.grammar_registry else None,
+            "capabilities": self.capabilities.ids(),
+            "evaluator_ids": sorted(self.evaluators),
             "policy": dict(self._policy),
+            "budget": self.budget.to_dict(),
             "rng_state": self.rng.getstate(),
         }
 
@@ -1053,12 +1368,22 @@ class SwarmCoordinator:
         path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: Path, ledger: SearchLedger) -> "SwarmCoordinator":
+    def load(
+        cls,
+        path: Path,
+        ledger: SearchLedger,
+        *,
+        capabilities: Optional[CapabilityRegistry] = None,
+    ) -> "SwarmCoordinator":
         """Restore coordinator state against an already restored ledger."""
         raw = json.loads(path.read_text(encoding="utf-8"))
         policy = dict(raw.get("policy", {}))
+        raw_grammar = raw.get("grammar") or {}
+        grammar_current = raw_grammar.get("current") if raw_grammar else None
         coordinator = cls(
             ledger,
+            grammar=StrategyGrammar.from_dict(grammar_current) if grammar_current else None,
+            capabilities=capabilities,
             min_support=int(policy.get("min_support", 2)),
             consensus_threshold=float(policy.get("consensus_threshold", 0.70)),
             pheromone_decay=float(policy.get("pheromone_decay", 0.92)),
@@ -1098,6 +1423,10 @@ class SwarmCoordinator:
             str(key): int(value) for key, value in raw.get("provider_rotation", {}).items()
         }
         coordinator.expansion_history = list(raw.get("expansion_history", []))
+        if raw.get("budget"):
+            coordinator.budget = BudgetMeter.from_dict(raw["budget"])
+        if coordinator.grammar_registry and raw_grammar.get("history"):
+            coordinator.grammar_registry.history = list(raw_grammar["history"])
         if raw.get("rng_state"):
             def as_tuple(value: Any) -> Any:
                 return tuple(as_tuple(item) for item in value) if isinstance(value, list) else value
@@ -1126,16 +1455,18 @@ class SwarmSearchEngine:
         verifier: Optional[EvidenceVerifier] = None,
         providers: Optional[Mapping[str, ExpansionProvider]] = None,
         provider_map: Optional[ProviderMap] = None,
+        event_sink: Optional[EventSink] = None,
         max_expansions: int = 1000,
         zero_yield_patience: int = 3,
         error_retry_limit: int = 1,
         expansion_only: bool = False,
         max_rounds: int = 100,
         max_steps: int = 1000,
+        max_reviews: int = 1000,
     ) -> None:
         if max_rounds <= 0 or max_steps <= 0:
             raise ValueError("max_rounds and max_steps must be positive")
-        if max_expansions <= 0 or zero_yield_patience <= 0 or error_retry_limit < 0:
+        if max_expansions <= 0 or zero_yield_patience <= 0 or error_retry_limit < 0 or max_reviews <= 0:
             raise ValueError("expansion budget and patience must be positive")
         if not coordinator.agents:
             raise ValueError("SwarmSearchEngine requires at least one agent")
@@ -1146,6 +1477,7 @@ class SwarmSearchEngine:
         self.boundary_generator = boundary_generator
         self.proposal_reviewer = proposal_reviewer
         self.verifier = verifier or EvidenceVerifier()
+        self.event_sink = event_sink
         for provider_id, provider in (providers or {}).items():
             self.coordinator.register_provider(provider_id, provider)
         for region_id, provider_ids in (provider_map or {}).items():
@@ -1159,6 +1491,8 @@ class SwarmSearchEngine:
         self.error_retry_limit = error_retry_limit
         self.expansion_only = bool(expansion_only)
         self.expansions = 0
+        self.max_reviews = max_reviews
+        self.reviews = 0
 
     def _widen_component(self, component: DomainComponent) -> None:
         generator = self.generators.get(component.component_id)
@@ -1201,7 +1535,19 @@ class SwarmSearchEngine:
             proposals_before = set(self.coordinator.proposals)
             novel = 0
             duplicates = 0
+            route_cursor = self.coordinator.provider_cursors.get(
+                self.coordinator._provider_key(region.region_id, provider_id)
+            )
             for option in batch.options:
+                self.ledger.record_source_hit(
+                    option,
+                    provider_id=provider_id,
+                    region_id=region.region_id,
+                    agent_id=agent.agent_id,
+                    cursor_snapshot=route_cursor.to_dict() if route_cursor else None,
+                    query_id=route_cursor.query if route_cursor else None,
+                    query_text=route_cursor.query if route_cursor else None,
+                )
                 try:
                     if self.ledger.add_option(option):
                         self.coordinator.novelty[option.option_id] = 1.0
@@ -1227,6 +1573,7 @@ class SwarmSearchEngine:
                 region.region_id, provider_id, novel=novel, duplicates=duplicates + batch.duplicates,
                 new_discoveries=len(set(self.coordinator.proposals) - proposals_before),
                 zero_yield_patience=self.zero_yield_patience,
+                progress=batch.progress,
             )
             stats = self.coordinator.provider_stats[self.coordinator._provider_key(region.region_id, provider_id)]
             if stats.errors > self.error_retry_limit and stats.last_error:
@@ -1303,6 +1650,8 @@ class SwarmSearchEngine:
                 and agent.agent_id not in proposal.challenging_agents
             ]
             for reviewer in reviewers:
+                if self.reviews >= self.max_reviews or not self.coordinator.consume_review(1):
+                    return
                 try:
                     result = self.proposal_reviewer(proposal, reviewer, self.ledger.goal)
                 except Exception as exc:
@@ -1326,16 +1675,23 @@ class SwarmSearchEngine:
                     note=note,
                     evidence_refs=evidence_refs,
                 )
+                self.reviews += 1
                 if proposal.status == "committed":
                     break
 
     def run(self) -> SwarmReport:
         self.steps = 0
         self.expansions = 0
+        self.reviews = 0
         stop_reason = "budget_exhausted"
         rounds = 0
         for rounds in range(1, self.max_rounds + 1):
             self.coordinator.sync_regions()
+            self.coordinator.begin_provider_round()
+            attempts_before = {
+                key: stats.attempts
+                for key, stats in self.coordinator.provider_stats.items()
+            }
             for component in list(self.ledger.components.values()):
                 self._widen_component(component)
             for agent in list(self.coordinator.agents.values()):
@@ -1363,9 +1719,18 @@ class SwarmSearchEngine:
                     observation = Observation(False, [], 0.0,
                                               f"executor_error: {type(exc).__name__}: {exc}")
                 self._ingest_observation_options(agent, observation)
-                self.ledger.record(option, observation, self.verifier)
+                self.ledger.record(
+                    option,
+                    observation,
+                    self.verifier,
+                    agent_id=agent.agent_id,
+                    executor_id=getattr(self.executor, "executor_id", type(self.executor).__name__),
+                )
+                if self.event_sink is not None:
+                    self.event_sink(self.ledger.events[-1])
                 self.coordinator.observe(agent.agent_id, observation)
                 self.steps += 1
+            self.coordinator.update_starvation_rounds(attempts_before)
             self._review_pending()
             self.coordinator.commit_ready()
             self.coordinator.evaporate_pheromone()
@@ -1380,16 +1745,23 @@ class SwarmSearchEngine:
                 proposal.status in {"proposed", "reviewing"}
                 for proposal in self.coordinator.proposals.values()
             )
+            if proposals_open and self.reviews >= self.max_reviews:
+                stop_reason = "review_budget_exhausted"
+                break
             if self.coordinator.region_providers and (self.expansion_only or not frontier_open):
                 routes_open = any(self.coordinator._provider_candidates(rid)
                                   for rid in self.coordinator.region_providers)
                 if not routes_open and not proposals_open:
-                    stop_reason = ("expansion_routes_paused" if any(
+                    stop_reason = ("request_budget_exhausted" if self.coordinator.budget.requests_remaining <= 0 else
+                                   "expansion_routes_paused" if any(
                         (s.paused or s.truncated) and not s.exhausted for s in self.coordinator.provider_stats.values()
                     ) else "expansion_routes_exhausted")
                     break
                 if self.expansions >= self.max_expansions:
                     stop_reason = "expansion_budget_exhausted"
+                    break
+                if self.coordinator.budget.requests_remaining <= 0:
+                    stop_reason = "request_budget_exhausted"
                     break
             generators_open = any(
                 not component.exhausted and component.component_id in self.generators
@@ -1441,4 +1813,8 @@ class SwarmSearchEngine:
             pheromone_nodes=len(self.coordinator.pheromone),
             visited_nodes=len(self.coordinator.visit_density),
             expansion_stats=self.coordinator.expansion_report(),
+            evidence_stats=self.ledger.evidence.stats(),
+            fairness=self.coordinator.fairness_report(),
+            relative_completeness=self.coordinator.relative_completeness_report(),
+            budget=self.coordinator.budget.to_dict(),
         )

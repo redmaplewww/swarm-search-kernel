@@ -1,0 +1,195 @@
+"""Local static server and SSE event bridge for Swarm Observatory.
+
+Run from the repository root:
+
+    python visualizer_server.py
+
+Then open http://127.0.0.1:8765/visualizer/.  The demo generator is only a
+replay source for the UI.  Real Codex work can POST event envelopes to
+``/api/ingest`` or use ``VisualizerEventBridge`` as an event_sink.
+"""
+from __future__ import annotations
+
+import json
+import math
+import random
+import threading
+import time
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from queue import Empty, Queue
+from typing import Any
+from urllib.parse import urlparse
+
+from visualizer_bridge import normalize_event
+
+ROOT = Path(__file__).resolve().parent
+STATIC = ROOT / "visualizer"
+
+
+class Hub:
+    def __init__(self) -> None:
+        self.lock = threading.RLock()
+        self.frames: list[dict[str, Any]] = []
+        self.clients: list[Queue[dict[str, Any]]] = []
+        self.run_id = "RUN-DEMO-07"
+        self.running = False
+
+    def reset(self, run_id: str) -> None:
+        with self.lock:
+            self.frames = []
+            self.run_id = run_id
+            self.running = True
+
+    def publish(self, frame: dict[str, Any]) -> None:
+        with self.lock:
+            frame.setdefault("run_id", self.run_id)
+            self.frames.append(frame)
+            for q in list(self.clients):
+                q.put(frame)
+
+    def subscribe(self) -> Queue[dict[str, Any]]:
+        q: Queue[dict[str, Any]] = Queue()
+        with self.lock:
+            self.clients.append(q)
+        return q
+
+    def unsubscribe(self, q: Queue[dict[str, Any]]) -> None:
+        with self.lock:
+            if q in self.clients:
+                self.clients.remove(q)
+
+
+HUB = Hub()
+
+
+def demo_frames(config: dict[str, Any]):
+    rng = random.Random(17)
+    agent_count = max(2, min(18, int(config.get("agents", 6))))
+    rounds = max(2, min(24, int(config.get("rounds", 12))))
+    roles = ["scout", "bridge", "auditor", "forager"]
+    agents = []
+    for i in range(agent_count):
+        agents.append({"agent_id": f"{roles[i % 4]}-{i+1:02d}", "role": roles[i % 4], "position": {"x": .14 + rng.random()*.13, "y": .74 + rng.random()*.13}, "energy": .98, "status": "idle", "visits": 0, "discoveries": 0, "local_memory_count": 0, "path": []})
+    regions = [
+        {"id":"research","label":"Research / 研究域","center":{"x":.20,"y":.25},"label_position":{"x":.10,"y":.12},"polygon":[{"x":.06,"y":.10},{"x":.33,"y":.07},{"x":.40,"y":.28},{"x":.29,"y":.42},{"x":.08,"y":.37}],"vector":{"evidence":.34,"novelty":.90},"unknown_boundary":.78},
+        {"id":"evidence","label":"Evidence / 证据域","center":{"x":.53,"y":.23},"label_position":{"x":.46,"y":.10},"polygon":[{"x":.39,"y":.08},{"x":.66,"y":.07},{"x":.75,"y":.26},{"x":.63,"y":.40},{"x":.43,"y":.36}],"vector":{"evidence":.88,"novelty":.58},"unknown_boundary":.48},
+        {"id":"validation","label":"Validation / 验证域","center":{"x":.81,"y":.27},"label_position":{"x":.72,"y":.12},"polygon":[{"x":.73,"y":.10},{"x":.95,"y":.13},{"x":.95,"y":.40},{"x":.77,"y":.45},{"x":.68,"y":.28}],"vector":{"evidence":.96,"novelty":.30},"unknown_boundary":.32},
+        {"id":"implementation","label":"Implementation / 实现域","center":{"x":.68,"y":.70},"label_position":{"x":.60,"y":.58},"polygon":[{"x":.51,"y":.49},{"x":.77,"y":.45},{"x":.93,"y":.61},{"x":.86,"y":.89},{"x":.59,"y":.91},{"x":.45,"y":.70}],"vector":{"evidence":.72,"novelty":.46},"unknown_boundary":.28},
+        {"id":"frontier","label":"Frontier / 未知边界","center":{"x":.24,"y":.69},"label_position":{"x":.10,"y":.56},"polygon":[{"x":.08,"y":.49},{"x":.40,"y":.44},{"x":.54,"y":.65},{"x":.43,"y":.88},{"x":.12,"y":.86}],"vector":{"evidence":.22,"novelty":.98},"unknown_boundary":.92},
+    ]
+    nodes = []
+    for i in range(30):
+        region = regions[i % len(regions)]
+        cx, cy = region["center"]["x"], region["center"]["y"]
+        angle = i * 2.399 + .4
+        radius = .025 + (i % 4) * .020 + rng.random()*.012
+        nodes.append({"id": f"node-{i:02d}", "region_id": region["id"], "x": max(.05, min(.95, cx + math.cos(angle)*radius)), "y": max(.08, min(.92, cy + math.sin(angle)*radius)), "kind": "frontier" if i % 3 else "verified", "title": f"{region['label'].split(' / ')[0]} candidate {i+1:02d}", "action": "scan unknown boundary" if i % 3 else "verify evidence chain", "content": "读取候选来源，提取可验证事实，并把结果写回共享记忆。" if i % 3 else "复核来源独立性与义务覆盖，决定是否沉淀为 verified 节点。", "source": f"provider://{region['id']}/page-{i+1:02d}", "status": "frontier" if i % 3 else "verified", "evidence_strength": .42 if i % 3 else .78})
+    pheromone: dict[str, float] = {}
+    edges: list[dict[str, Any]] = []
+    proposals: list[dict[str, Any]] = []
+    seq = 0
+    for round_id in range(1, rounds + 1):
+        for agent in agents:
+            seq += 1
+            target = nodes[(seq * 3 + round_id) % len(nodes)]
+            # Pull entities toward meaningful regions while retaining an exploratory wobble.
+            old = agent["position"]
+            toward = .20 + rng.random()*.12
+            agent["position"] = {"x": max(.04, min(.96, old["x"] + (target["x"]-old["x"])*toward + (rng.random()-.5)*.055)), "y": max(.06, min(.94, old["y"] + (target["y"]-old["y"])*toward + (rng.random()-.5)*.055))}
+            agent["status"] = "moving" if seq % 5 else "reviewing"
+            agent["energy"] = max(.24, agent["energy"] - (.012 + rng.random()*.018))
+            agent["visits"] += 1; agent["local_memory_count"] += 1
+            if seq % 4 == 0: agent["discoveries"] += 1
+            agent["path"] = (agent.get("path") or [])[-8:] + [target["id"]]
+            pheromone[target["id"]] = round(pheromone.get(target["id"], 0) * float(config.get("pheromone_decay", .92)) + .35 + rng.random()*.55, 3)
+            for node in nodes:
+                if node["id"] != target["id"] and node["id"] in pheromone:
+                    pheromone[node["id"]] = round(pheromone[node["id"]] * float(config.get("pheromone_decay", .92)), 3)
+            status = "verified" if seq % 7 in (0, 1) else ("rejected" if seq % 13 == 0 else "frontier")
+            kind = "bridge" if round_id in (4, 8) and agent["role"] == "bridge" and seq % 3 == 0 else ("proposal" if seq % 11 == 0 else "search")
+            target["status"] = status; target["last_agent"] = agent["agent_id"]; target["visits"] = target.get("visits", 0) + 1; target["evidence_strength"] = round(.52 + rng.random()*.42, 2)
+            reason = {"verified": "证据阈值达标，路径写入共享记忆", "rejected": "独立性不足，路径保留为负证据", "frontier": "沿未知边界扩展搜索"}[status]
+            if kind == "bridge":
+                from_id, to_id = f"node-{(seq*2)%len(nodes):02d}", target["id"]
+                edges.append({"from": from_id, "to": to_id, "kind": "bridge"})
+                proposals.append({"id": f"bridge-{seq}", "status": "committed", "title": "跨域桥接已建立"})
+                reason = "桥接证据通过复核，跨域连边已提交"
+            elif kind == "proposal":
+                proposals.append({"id": f"proposal-{seq}", "status": "reviewing", "title": "新前沿候选等待独立复核"})
+                reason = "新前沿进入提案队列，等待独立复核"
+            bridge_links = [
+                {"from":"research","to":"evidence","status":"committed" if round_id >= 4 else "reviewing"},
+                {"from":"evidence","to":"validation","status":"committed" if round_id >= 8 else "reviewing"},
+                {"from":"evidence","to":"implementation","status":"committed" if round_id >= 10 else "reviewing"},
+            ]
+            route_nodes = [n["id"] for n in nodes if n["region_id"] == target["region_id"]][-4:]
+            yield {"seq": seq, "round": round_id, "step": seq, "kind": kind, "status": status, "agent_id": agent["agent_id"], "active_position": dict(agent["position"]), "evidence_strength": round(.52 + rng.random()*.42, 2), "coverage": min(.98, .10 + seq/(rounds*agent_count)*.86), "reason": reason, "frontier": max(4, 31 - seq//3), "bridges": len([e for e in edges if e["kind"] == "bridge"]), "unknown_boundary": max(.08, .88 - seq/(rounds*agent_count)*.71), "agents": [dict(a) for a in agents], "nodes": list(nodes), "edges": list(edges), "regions": list(regions), "search_boundary":{"label":"ACTIVE SEARCH BOUNDARY / 0–1 VECTOR SPACE","polygon":[{"x":.035,"y":.045},{"x":.965,"y":.045},{"x":.965,"y":.955},{"x":.035,"y":.955}]}, "bridge_links": bridge_links, "pheromone_routes": [{"nodes": route_nodes, "strength": max(1, len(route_nodes))}] if len(route_nodes) > 1 else [], "vector_axes":{"x":"证据强度","y":"新颖度"}, "pheromone": dict(pheromone), "proposals": list(proposals), "goal": config.get("goal", "")}
+
+
+def stream_demo(config: dict[str, Any]) -> None:
+    HUB.reset(f"RUN-CODEX-{int(time.time()) % 10000:04d}")
+    for frame in demo_frames(config):
+        HUB.publish(frame)
+        time.sleep(.12)
+    with HUB.lock:
+        HUB.running = False
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt: str, *args: Any) -> None: return
+
+    def send_json(self, payload: Any, status: int = 200) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode()
+        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.send_header("Access-Control-Allow-Origin", "*"); self.end_headers(); self.wfile.write(body)
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        if path == "/api/health": return self.send_json({"ok": True, "run_id": HUB.run_id, "running": HUB.running})
+        if path == "/api/session":
+            with HUB.lock: frames = HUB.frames[-120:]
+            return self.send_json({"run_id": HUB.run_id, "running": HUB.running, "frames": frames})
+        if path == "/api/events": return self.stream_events()
+        if path in ("/", "/visualizer", "/visualizer/"): path = "/visualizer/index.html"
+        if path.startswith("/visualizer/"):
+            file_path = (STATIC / path.removeprefix("/visualizer/")).resolve()
+            if STATIC.resolve() not in file_path.parents and file_path != STATIC.resolve(): return self.send_error(403)
+            if file_path.exists() and file_path.is_file():
+                data = file_path.read_bytes(); mime = "text/html" if file_path.suffix == ".html" else "text/css" if file_path.suffix == ".css" else "application/javascript"
+                self.send_response(200); self.send_header("Content-Type", f"{mime}; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
+        self.send_error(404)
+
+    def stream_events(self) -> None:
+        q = HUB.subscribe(); self.send_response(200); self.send_header("Content-Type", "text/event-stream; charset=utf-8"); self.send_header("Cache-Control", "no-cache"); self.send_header("Connection", "keep-alive"); self.send_header("Access-Control-Allow-Origin", "*"); self.end_headers()
+        try:
+            with HUB.lock: backlog = list(HUB.frames[-30:])
+            for frame in backlog: self.wfile.write(f"event: frame\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n".encode()); self.wfile.flush()
+            while True:
+                try: frame = q.get(timeout=15); payload = f"event: frame\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n".encode()
+                except Empty: payload = b": keep-alive\n\n"
+                self.wfile.write(payload); self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError): pass
+        finally: HUB.unsubscribe(q)
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path; length = int(self.headers.get("Content-Length", "0")); raw = self.rfile.read(length) if length else b"{}"
+        try: payload = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError: return self.send_json({"error": "invalid JSON"}, 400)
+        if path == "/api/run":
+            if HUB.running: return self.send_json({"ok": True, "run_id": HUB.run_id, "status": "already_running"})
+            threading.Thread(target=stream_demo, args=(payload,), daemon=True).start(); return self.send_json({"ok": True, "status": "started"}, 202)
+        if path == "/api/ingest":
+            frame = normalize_event(payload, seq=len(HUB.frames)+1); frame.update({k: payload[k] for k in ("round", "step", "active_position", "agents", "nodes", "regions", "search_boundary", "edges", "bridge_links", "pheromone_routes", "pheromone", "frontier", "bridges", "unknown_boundary") if k in payload}); HUB.publish(frame); return self.send_json({"ok": True, "seq": frame["seq"]}, 202)
+        if path == "/api/reset": HUB.reset("RUN-RESET"); return self.send_json({"ok": True})
+        self.send_error(404)
+
+
+def main() -> None:
+    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
+    print("Swarm Observatory: http://127.0.0.1:8765/visualizer/")
+    server.serve_forever()
+
+
+if __name__ == "__main__": main()

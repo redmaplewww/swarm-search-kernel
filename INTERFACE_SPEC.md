@@ -2,6 +2,59 @@
 
 当前实现是 Python 包 `search_domain`，不是 Skill。`agent_search.py` 是兼容入口和命令行 facade；新代码应从包导入。
 
+## 通用初始化入口
+
+新任务不应调用 `search_domain.cli --demo` 作为搜索入口。使用
+`SearchRequest`、`ProviderRegistry` 和 `initialize_search()` 创建真实的
+`SearchSession`：初始化器生成 `SearchPlan`，创建目标和根域、Agent 池、Provider
+路由以及开放域预算，然后启动 `SwarmSearchEngine`。没有匹配 Provider 或执行器时
+会抛出 `SearchInitializationError`，不会静默回退到 demo。
+
+```python
+from search_domain import ProviderRegistry, SearchRequest, initialize_search
+
+registry = ProviderRegistry()
+registry.register("source", provider_factory)
+session = initialize_search(
+    SearchRequest(
+        "research a new topic",
+        obligations=("evidence coverage",),
+        provider_ids=("source",),
+    ),
+    registry=registry,
+    executor=real_executor,
+)
+report = session.run()
+```
+
+初始化器保持领域中立：默认只创建一个开放 root 域，后续领域组件由 Provider 的
+discovery proposal 经独立复核后加入。论文、网页、财报、课程和实验等能力必须以
+Provider/Executor/Verifier 注册，不写入核心搜索器。
+
+### Grammar、Capability 与恢复
+
+`initialize_search()` 默认创建 `generic-open-world` 的 `StrategyGrammar` 和
+`CapabilityRegistry`。调用方可以通过 `SearchRequest.initial_grammar` 提供初始
+语法，或通过 `capabilities=` 注入受信 Provider/Evaluator 工厂。提案只能引用
+已注册的 capability ID；工厂可以提供 `validate(grammar, payload)` 方法，返回
+`False` 时能力不会激活。能力激活失败会保留提案并写入
+`capability_activation_failed` 事件。
+
+已保存的会话可以使用：
+
+```python
+session = SearchSession.resume(
+    "artifacts/search_session",
+    registry=registry,
+    executor=real_executor,
+)
+report = session.run()
+```
+
+恢复会重新加载目标、游标、Provider 统计、Agent 路径、grammar/domain 版本和
+证据账本；动态 Provider 依据已提交提案和重新注册的 capability factory 构造。
+缺失的 Provider 或 capability 会显式失败，不会静默从头开始。
+
 ```python
 from search_domain import (
     GoalSpec, DomainComponent, Option, Observation, CandidateBatch,
@@ -269,6 +322,12 @@ blocked 次数和 exhausted 状态。当一个 Provider 没有新产出或已经
 纯检索适配器可设 `expansion_only=True`：只扩张搜索域，不执行新候选，候选保留在
 frontier 供后续筛选流程使用，避免把检索等同于审查。
 
+Web Provider 可以通过请求 `metadata` 提供 `provider_id`，适配器会把该 ID 写入
+每个 `SearchCursor`；同一 Web 适配器挂载到多条路线时不能复用固定的
+`web-search` 游标身份。通用词法扩张还支持可选的 `expansion_term_allowlist`，
+用于限制由标题/摘要生成的下一轮查询词。白名单只控制查询扩张，不把 HTTP 可访问
+或关键词命中提升为科学证据；领域适配器仍需自行做来源和内容核验。
+
 收益在账本去重及提案入库后计算。重复候选不算新增；连续零收益达到
 `zero_yield_patience` 时暂停该路线。网络异常单独记录 `errors`/`last_error`，
 保留游标并按有限重试策略恢复，不增加零收益计数；超过 `error_retry_limit` 后才暂停。
@@ -291,3 +350,34 @@ WENO 实例保存原始响应、请求日志、候选元数据、账本、协调
 当前限制：Provider 集由调用方注册；提案可以组合已注册的 Provider，但没有自动构造新 Provider 的代码合成器；
 共识要求不同 Agent 身份，但无法仅凭身份保证独立证据。向量相似度和信息素
 只影响搜索优先级，不能作为完整性证明。
+
+### 三层证据账本
+
+候选去重与证据计数分离。`EvidenceLedger` 保存三类记录：
+
+- `CanonicalSource`：归一化 URL、文档标识或内容哈希后的唯一来源；
+- `SourceHit`：查询、Provider、Region、Agent 和游标发现该来源的路径；
+- `ObservationRecord`：执行器对来源的实际观察、证据强度、义务匹配、内容哈希和独立性组。
+
+同一来源被多个查询命中时只增加命中记录，不增加独立来源数；同一来源的多次执行仍保留多个 Observation。`SwarmReport.evidence_stats`、
+`fairness` 和 `relative_completeness` 分别报告证据数量、路线欠账和预算内搜索前缀指标。
+
+### 运行预算与公平调度
+
+`SearchRequest` 支持 `review_budget`、`request_budget`、`fairness_window` 和
+`max_starvation_rounds`。Provider 每次扩张调用默认消耗一个 request budget；
+适配器可以通过 `coordinator.consume_request(n)` 记录额外外部调用。提案复核通过
+`coordinator.consume_review()` 计量，预算耗尽时保留 pending proposal，并使用
+`review_budget_exhausted` 或 `request_budget_exhausted` 停止原因。
+
+调度按 Provider/Region 的尝试次数和 starvation rounds 选择欠账路线，并在
+`SwarmReport.fairness` 中报告窗口、路线欠账、区域欠账和最低配额是否满足。它保证
+预算内的机会分配，不表示所有来源已经被搜索。
+
+### Capability 描述符
+
+Bootstrap 的 `ProviderRegistry` 使用严格能力注册。动态 Provider 需要
+`CapabilityDescriptor`，声明类型、最大调用次数、最大运行时间和 witness；提案
+payload 中的 `capability_witness` 必须匹配。旧的直接 `SwarmCoordinator` 注册接口
+仍允许非严格模式，以保持已有领域适配器兼容。当前能力校验是资源和输入契约层，
+尚未提供操作系统级沙箱。

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Swarm Observatory · 搜索轨迹控制台</title>
+  <link rel="stylesheet" href="/visualizer/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <header class="topbar">
+      <div class="brand-block">
+        <div class="brand-mark"><span></span><span></span><span></span></div>
+        <div>
+          <div class="eyebrow">CODEX / SWARM KERNEL</div>
+          <h1>搜索轨迹控制台</h1>
+        </div>
+      </div>
+      <div class="run-state"><i class="pulse-dot"></i><span id="connectionLabel">本地回放模式</span><span class="divider"></span><span id="runId">RUN–DEMO–07</span></div>
+      <div class="top-actions">
+        <button class="icon-button" id="fitView" title="适配视图">⌖</button>
+        <button class="ghost-button" id="exportJson">导出事件</button>
+        <button class="primary-button" id="runCodex">由 Codex 运行</button>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <aside class="control-rail panel">
+        <div class="panel-heading">
+          <div><span class="section-kicker">01 / CONFIGURE</span><h2>搜索配置</h2></div>
+          <span class="live-chip">LIVE</span>
+        </div>
+        <label class="field-label">目标陈述<textarea id="goalInput">在开放知识域中寻找可验证、可桥接的证据路径</textarea></label>
+        <div class="field-grid">
+          <label class="field-label">虫群个体<input id="agentsInput" type="number" min="2" max="18" value="6" /></label>
+          <label class="field-label">搜索轮次<input id="roundsInput" type="number" min="2" max="24" value="12" /></label>
+        </div>
+        <div class="field-grid">
+          <label class="field-label">证据阈值<input id="thresholdInput" type="number" min="0" max="1" value="0.70" step="0.01" /></label>
+          <label class="field-label">最大步数<input id="stepsInput" type="number" min="10" max="5000" value="240" /></label>
+        </div>
+        <div class="field-grid">
+          <label class="field-label">最小支持<input id="supportInput" type="number" min="1" max="8" value="2" /></label>
+          <label class="field-label">拓宽常数<input id="widenInput" type="number" min="0.1" max="8" value="2.0" step="0.1" /></label>
+        </div>
+        <label class="field-label">探索率 <output id="exploreValue">0.35</output><input id="exploreInput" type="range" min="0" max="1" value="0.35" step="0.01" /></label>
+        <label class="field-label">信息素衰减 <output id="decayValue">0.92</output><input id="decayInput" type="range" min="0.7" max="1" value="0.92" step="0.01" /></label>
+        <div class="switch-row"><div><strong>前沿探索</strong><small>允许未知边界继续展开</small></div><button class="switch on" data-setting="frontier" aria-pressed="true"><span></span></button></div>
+        <div class="switch-row"><div><strong>桥接验证</strong><small>独立证据达到阈值后连边</small></div><button class="switch on" data-setting="bridges" aria-pressed="true"><span></span></button></div>
+        <div class="switch-row"><div><strong>局部记忆</strong><small>在实体选择时惩罚重复路径</small></div><button class="switch on" data-setting="memory" aria-pressed="true"><span></span></button></div>
+        <div class="rail-divider"></div>
+        <div class="legend-title">实体角色</div>
+        <div class="role-list">
+          <div><span class="role-dot scout"></span>Scout <small>边界侦察</small></div>
+          <div><span class="role-dot bridge"></span>Bridge <small>跨域连通</small></div>
+          <div><span class="role-dot auditor"></span>Auditor <small>证据复核</small></div>
+          <div><span class="role-dot forager"></span>Forager <small>高收益采样</small></div>
+        </div>
+        <div class="rail-footer"><span class="tiny-grid"></span><span>事件桥已就绪</span><code>POST /api/ingest</code></div>
+      </aside>
+
+      <section class="stage panel">
+        <div class="stage-toolbar">
+          <div><span class="section-kicker">02 / OBSERVE</span><h2>共享搜索空间</h2></div>
+          <div class="stage-stats"><span><b id="roundStat">R 01</b><small>当前轮次</small></span><span><b id="stepStat">000</b><small>执行步数</small></span><span><b id="coverageStat">18%</b><small>覆盖度</small></span></div>
+        </div>
+        <div class="canvas-wrap">
+          <canvas id="swarmCanvas" aria-label="虫群搜索空间动画"></canvas>
+          <div id="nodeOverlay" class="node-overlay" aria-label="可点击搜索节点"></div>
+          <div class="canvas-hud hud-top-left"><span class="hud-symbol">◌</span><span>PHEROMONE FIELD</span></div>
+          <div class="canvas-hud hud-top-right"><span class="legend-line cyan"></span>已验证路径 <span class="legend-line yellow"></span>前沿候选 <span class="legend-line violet"></span>桥接提案</div>
+          <div class="canvas-hud hud-bottom-left"><span class="coord-label">X</span><span id="coordX">0.00</span><span class="coord-label">Y</span><span id="coordY">0.00</span></div>
+          <div class="canvas-hud hud-bottom-right"><span class="mini-status"></span><span id="canvasStatus">等待事件流</span></div>
+        </div>
+        <div class="transport">
+          <button class="transport-button" id="playToggle" title="播放/暂停">▶</button>
+          <button class="transport-button subtle" id="stepBack" title="上一步">‹</button>
+          <button class="transport-button subtle" id="stepForward" title="下一步">›</button>
+          <div class="scrub-wrap"><input id="timeline" type="range" min="0" max="1" value="0" /><div class="scrub-meta"><span id="timelineLabel">事件 0 / 0</span><span id="timeLabel">00:00.0</span></div></div>
+          <label class="speed-control">速度 <select id="speedInput"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+        </div>
+      </section>
+
+      <aside class="inspector panel">
+        <div class="panel-heading"><div><span class="section-kicker">03 / INSPECT</span><h2>状态透镜</h2></div><span class="inspect-id" id="selectedId">SWARM / 06</span></div>
+        <div class="metric-grid"><div class="metric-card"><span>信息素节点</span><strong id="pheromoneStat">0</strong><em>共享记忆</em></div><div class="metric-card"><span>前沿候选</span><strong id="frontierStat">0</strong><em>待探索</em></div><div class="metric-card"><span>桥接边</span><strong id="bridgeStat">0</strong><em>已连通</em></div><div class="metric-card"><span>未知边界</span><strong id="boundaryStat">82%</strong><em>剩余质量</em></div></div>
+        <div class="inspector-section"><div class="subheading"><span>实体状态</span><span id="entityCount">6 online</span></div><div id="agentList" class="agent-list"></div></div>
+        <div class="inspector-section selected-entity"><div class="subheading"><span>选中实体</span><span id="selectedRole" class="role-tag">SCOUT</span></div><div class="entity-summary"><div class="entity-orb" id="entityOrb"></div><div><strong id="selectedAgent">scout-01</strong><p id="selectedAction">正在探测 unknown boundary</p></div></div><div class="energy-line"><span>能量</span><div><i id="energyBar" style="width:78%"></i></div><b id="energyValue">0.78</b></div><div class="mini-facts"><span><small>局部记忆</small><b id="memoryValue">14</b></span><span><small>访问节点</small><b id="visitValue">28</b></span><span><small>发现</small><b id="discoverValue">4</b></span></div></div>
+        <div class="inspector-section point-section"><div class="subheading"><span>搜索点详情</span><span id="pointState" class="signal-live"><i></i> 点击节点</span></div><div id="pointDetail" class="point-detail empty"><span class="point-cross">＋</span><p>点击空间中的节点，查看 AI 在这里执行了什么。</p></div></div>
+        <div class="inspector-section"><div class="subheading"><span>最近信号</span><span class="signal-live"><i></i> STREAM</span></div><div id="eventList" class="event-list"></div></div>
+      </aside>
+    </main>
+
+    <footer class="bottom-console panel"><div class="console-label"><span class="section-kicker">04 / TRACE</span><strong>运行轨迹</strong></div><div class="trace-ticks" id="traceTicks"></div><div class="console-summary"><span class="summary-dot cyan"></span><span id="traceSummary">等待 Codex 事件</span><button id="clearTrace" class="text-button">清除</button></div></footer>
+  </div>
+  <script src="/visualizer/app.js" defer></script>
+</body>
+</html>

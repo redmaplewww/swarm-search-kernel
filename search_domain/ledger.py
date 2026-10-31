@@ -7,6 +7,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Iterable
 
+from .evidence import EvidenceLedger
 from .models import DomainComponent, GoalSpec, Observation, Option, OptionStatus
 from .verifier import EvidenceVerifier
 
@@ -24,6 +25,7 @@ class SearchLedger:
         self.obligation_evidence: dict[str, list[str]] = {item: [] for item in goal.obligations}
         self.edges: dict[str, set[str]] = {key: set() for key in self.components}
         self.events: list[dict[str, Any]] = []
+        self.evidence = EvidenceLedger()
 
     def add_component(self, component: DomainComponent) -> None:
         self.components.setdefault(component.component_id, component)
@@ -39,9 +41,50 @@ class SearchLedger:
         self.options[option.option_id] = option
         self.signatures[option.signature] = option.option_id
         self.status[option.option_id] = OptionStatus.FRONTIER.value
+        for reference in option.evidence_refs:
+            self.evidence.upsert_source(reference, title=option.title)
         return True
 
-    def record(self, option: Option, observation: Observation, verifier: EvidenceVerifier) -> dict[str, Any]:
+    def record_source_hit(
+        self,
+        option: Option,
+        *,
+        provider_id: str,
+        region_id: str,
+        agent_id: str | None = None,
+        cursor_snapshot: dict[str, Any] | None = None,
+        rank: int | None = None,
+        query_id: str | None = None,
+        query_text: str | None = None,
+        relevance_features: dict[str, Any] | None = None,
+        raw_response_ref: str | None = None,
+    ) -> None:
+        """Record every discovery route without changing frontier deduplication."""
+        for reference in option.evidence_refs:
+            self.evidence.record_hit(
+                reference=reference,
+                provider_id=provider_id,
+                region_id=region_id,
+                agent_id=agent_id,
+                cursor_snapshot=cursor_snapshot,
+                rank=rank,
+                query_id=query_id,
+                query_text=query_text,
+                relevance_features=relevance_features,
+                raw_response_ref=raw_response_ref,
+                title=option.title,
+            )
+
+    def record(
+        self,
+        option: Option,
+        observation: Observation,
+        verifier: EvidenceVerifier,
+        *,
+        agent_id: str | None = None,
+        executor_id: str = "default-executor",
+        independent_group: str | None = None,
+    ) -> dict[str, Any]:
         result = verifier.verify(self.goal, observation)
         target = observation.connected_component or option.bridge_to
         bridge_verified = bool(
@@ -66,6 +109,21 @@ class SearchLedger:
         if bridge_verified:
             self.edges[option.component_id].add(target)
             self.edges[target].add(option.component_id)
+        source_references = list(dict.fromkeys(option.evidence_refs + observation.evidence_refs))
+        self.evidence.record_observation(
+            option_id=option.option_id,
+            source_references=source_references,
+            agent_id=agent_id,
+            executor_id=executor_id,
+            status=self.status[option.option_id],
+            facts=observation.facts,
+            evidence_refs=observation.evidence_refs,
+            evidence_strength=observation.evidence_strength,
+            obligation_matches=result.matched_obligations,
+            independent_group=observation.independent_group or independent_group,
+            error=observation.notes if not observation.success else None,
+            notes=observation.notes,
+        )
         event = {
             "option_id": option.option_id,
             "component_id": option.component_id,
@@ -95,7 +153,7 @@ class SearchLedger:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": "1.0",
+            "schema_version": "1.1",
             "goal": self.goal.to_dict(),
             "components": {key: asdict(value) for key, value in self.components.items()},
             "options": {key: asdict(value) for key, value in self.options.items()},
@@ -105,6 +163,7 @@ class SearchLedger:
             "obligation_evidence": self.obligation_evidence,
             "edges": {key: sorted(value) for key, value in self.edges.items()},
             "events": self.events,
+            "evidence": self.evidence.to_dict(),
         }
 
     def save(self, path: Path) -> None:
@@ -132,4 +191,5 @@ class SearchLedger:
         ledger.obligation_evidence = {key: list(value) for key, value in raw["obligation_evidence"].items()}
         ledger.edges = {key: set(value) for key, value in raw["edges"].items()}
         ledger.events = list(raw["events"])
+        ledger.evidence = EvidenceLedger.from_dict(raw.get("evidence", {}))
         return ledger

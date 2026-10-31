@@ -2,6 +2,17 @@
 
 from .adapters import vectorize_goal
 from .engine import SearchEngine
+from .budget import BudgetMeter, BudgetPolicy
+from .evidence import CanonicalSource, EvidenceLedger, ObservationRecord, SourceHit, canonicalize_reference
+from .grammar import (
+    CapabilityRegistry,
+    CapabilityDescriptor,
+    DimensionSpec,
+    GrammarRegistry,
+    OperatorSpec,
+    StrategyGrammar,
+    proposal_fingerprint,
+)
 from .interfaces import BridgeGenerator, CandidateGenerator, EventSink, Executor, Verifier
 from .ledger import SearchLedger
 from .models import (
@@ -32,19 +43,41 @@ from .swarm import (
     DomainRegion,
     ExpansionBatch,
     ExpansionStats,
+    ExpansionProvider,
     SearchCursor,
     SwarmCoordinator,
     SwarmReport,
     SwarmSearchEngine,
 )
 from .verifier import EvidenceVerifier
+from .web_provider import WebEvidenceExecutor, WebSearchProvider, web_search_provider_factory
+from .bootstrap import (
+    ProviderDefinition,
+    ProviderRegistry,
+    RuntimePolicy,
+    SearchBootstrapper,
+    SearchInitializationError,
+    SearchPlan,
+    SearchRequest,
+    SearchSession,
+    initialize_search,
+)
 
 __all__ = [
     "BridgeGenerator", "CandidateBatch", "CandidateGenerator", "DomainComponent", "EvidenceVerifier",
     "EventSink", "Executor", "GoalSpec", "Observation", "Option", "OptionStatus", "ProgressiveScheduler",
     "SearchConfig", "SearchEngine", "SearchLedger", "SearchReport", "VerificationResult", "Verifier", "parse_goal",
     "parse_observation", "parse_option", "vectorize_goal", "AgentState", "DiscoveryProposal", "DomainRegion",
-    "SwarmCoordinator", "SwarmReport", "SwarmSearchEngine", "DISCOVERY_INPUT_SCHEMA",
+    "SwarmCoordinator", "SwarmReport", "SwarmSearchEngine", "ExpansionProvider", "DISCOVERY_INPUT_SCHEMA",
     "OBSERVATION_OUTPUT_SCHEMA", "SWARM_REPORT_SCHEMA", "SearchCursor", "ExpansionBatch", "ExpansionStats",
     "SEARCH_CURSOR_SCHEMA", "EXPANSION_BATCH_SCHEMA",
+    "CapabilityRegistry", "DimensionSpec", "GrammarRegistry", "OperatorSpec",
+    "CapabilityDescriptor",
+    "StrategyGrammar", "proposal_fingerprint",
+    "ProviderDefinition", "ProviderRegistry", "RuntimePolicy", "SearchBootstrapper",
+    "SearchInitializationError", "SearchPlan", "SearchRequest", "SearchSession",
+    "initialize_search",
+    "WebEvidenceExecutor", "WebSearchProvider", "web_search_provider_factory",
+    "CanonicalSource", "SourceHit", "ObservationRecord", "EvidenceLedger", "canonicalize_reference",
+    "BudgetPolicy", "BudgetMeter",
 ]

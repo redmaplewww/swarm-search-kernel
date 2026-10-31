@@ -352,6 +352,27 @@ class SwarmSearchTests(unittest.TestCase):
         coord.resume_provider("root", "dup")
         self.assertEqual(coord.provider_cursors["root::dup"].offset, 3)
 
+    def test_cursor_progress_prevents_zero_yield_pause_for_open_world_provider(self):
+        calls = []
+        def paged_duplicate(region, cursor, agent, shared):
+            calls.append(cursor.offset)
+            if len(calls) < 4:
+                return ExpansionBatch(
+                    options=[Option("same-progress", "root", "same")],
+                    cursor=SearchCursor("paged", offset=cursor.offset + 1),
+                    progress=True,
+                )
+            return ExpansionBatch(
+                cursor=SearchCursor("paged", offset=cursor.offset + 1),
+                exhausted=True,
+                progress=True,
+            )
+        ledger, coord, engine = self.provider_engine({"paged": paged_duplicate}, zero_yield_patience=2)
+        report = engine.run()
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(report.stop_reason, "expansion_routes_exhausted")
+        self.assertEqual(coord.expansion_report()["root::paged"]["consecutive_zero"], 0)
+
     def test_three_sources_are_fair_and_errors_are_not_zero_yield(self):
         calls = []
         def source(pid):
