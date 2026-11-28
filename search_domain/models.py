@@ -94,6 +94,8 @@ class Option:
     evidence_refs: List[str] = field(default_factory=list)
     bridge_to: Optional[str] = None
     kind: str = "search"
+    grammar_version: int = 1
+    evaluator_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.option_id or not self.component_id or not self.title.strip():

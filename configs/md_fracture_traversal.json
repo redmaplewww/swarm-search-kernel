@@ -1,0 +1,24 @@
+{
+  "mode": "active",
+  "strategy": "traversal",
+  "goal": "Explore atomistic mechanisms of metal fracture from the origin, including neighboring mechanisms, microstructure, loading conditions and model validity.",
+  "agents": 3,
+  "request_budget": 6,
+  "read_budget": 8,
+  "expansion_budget": 8,
+  "tool_budget": 14,
+  "step_size": 1,
+  "density": 2,
+  "precision": 0.5,
+  "pheromone_strength": 1.0,
+  "evaporation": 0.1,
+  "max_pending": 3,
+  "context_tokens": 2000,
+  "routes": [
+    {
+      "id": "host-search",
+      "facet": "topic",
+      "queries": ["molecular dynamics atomistic mechanisms metal fracture void coalescence intergranular crack tip"]
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+[
+  {
+    "profile_id": "search_memory",
+    "spec": {
+      "label": "搜索记录与候选经验口径",
+      "visible_statuses": [
+        "candidate",
+        "trial",
+        "active"
+      ],
+      "visible_types": [
+        "search_space",
+        "search_attempt",
+        "search_experience",
+        "search_lesson"
+      ],
+      "include_suggested_tags": true,
+      "read_budget_chars": 40000,
+      "catalog_limit": 100,
+      "read_max_entries": 10,
+      "must_read": {}
+    }
+  }
+]

@@ -1,0 +1,20 @@
+{
+  "retrieval_date":"2026-10-27",
+  "sources":[
+    {"title":"Annual Report 2024","institution":"Microsoft","date":"2024-07-30","url":"https://www.microsoft.com/investor/reports/ar24/index.html","type":"company filing","supports":"Azure AI consumption, Copilot subscriptions and commercial cloud scale"},
+    {"title":"FY2025 Q4 shareholder letter","institution":"Alphabet","date":"2025-07-23","url":"https://abc.xyz/investor/","type":"company filing","supports":"Google Cloud AI infrastructure and Gemini monetization signals"},
+    {"title":"2024 Annual Report","institution":"Amazon","date":"2025-02-07","url":"https://www.annualreports.com/HostedData/AnnualReportArchive/a/NASDAQ_AMZN_2024.pdf","type":"company filing","supports":"AWS Bedrock usage and cloud consumption model"},
+    {"title":"Form 10-K 2024","institution":"Salesforce","date":"2025-03-05","url":"https://investor.salesforce.com/financials/default.aspx","type":"company filing","supports":"seat-based SaaS plus Data/AI upsell"},
+    {"title":"OpenAI API pricing","institution":"OpenAI","date":"2026-10-27","url":"https://openai.com/api/pricing/","type":"official pricing","supports":"token/usage pricing and enterprise tiers"},
+    {"title":"Anthropic API pricing","institution":"Anthropic","date":"2026-10-27","url":"https://www.anthropic.com/pricing","type":"official pricing","supports":"per-token API and team/enterprise plans"},
+    {"title":"Google Gemini API pricing","institution":"Google","date":"2026-10-27","url":"https://ai.google.dev/pricing","type":"official pricing","supports":"model input/output and batch pricing"},
+    {"title":"GitHub Copilot plans","institution":"GitHub","date":"2026-10-27","url":"https://github.com/features/copilot/plans","type":"official pricing","supports":"individual, business and enterprise seat subscriptions"},
+    {"title":"State of AI Report 2025","institution":"Air Street Capital","date":"2025-10-13","url":"https://www.stateof.ai/","type":"industry research","supports":"capital, model and application market trends"},
+    {"title":"The economic potential of generative AI","institution":"McKinsey Global Institute","date":"2023-06-14","url":"https://www.mckinsey.com/capabilities/quantumblack/our-insights/the-economic-potential-of-generative-ai-the-next-productivity-frontier","type":"consulting research","supports":"use-case value pools and productivity estimate (scenario, not revenue)"},
+    {"title":"Generative AI market outlook","institution":"Stanford HAI AI Index 2025","date":"2025-04-07","url":"https://aiindex.stanford.edu/report/","type":"academic/industry database","supports":"investment, model cost and adoption indicators"},
+    {"title":"Digital Markets Act and AI platform obligations","institution":"European Commission","date":"2024-2026","url":"https://digital-markets-act.ec.europa.eu/","type":"regulatory","supports":"platform access, self-preferencing and interoperability risks"},
+    {"title":"Executive Order 14110 Safe, Secure, and Trustworthy AI","institution":"The White House","date":"2023-10-30","url":"https://www.federalregister.gov/documents/2023/11/01/2023-24283/safe-secure-and-trustworthy-development-and-use-of-artificial-intelligence","type":"regulatory","supports":"governance, reporting and safety cost drivers"},
+    {"title":"AI Act","institution":"European Union","date":"2024-08-01","url":"https://eur-lex.europa.eu/eli/reg/2024/1689/oj","type":"regulatory","supports":"risk classification and compliance obligations"},
+    {"title":"2025 AI in the Enterprise survey","institution":"Deloitte","date":"2025","url":"https://www.deloitte.com/us/en/insights/focus/cognitive-technologies/state-of-generative-ai-in-the-enterprise.html","type":"survey","supports":"enterprise adoption, scaling and ROI barriers"}
+  ]
+}

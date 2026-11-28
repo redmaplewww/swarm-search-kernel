@@ -51,6 +51,8 @@ from .swarm import (
 )
 from .verifier import EvidenceVerifier
 from .web_provider import WebEvidenceExecutor, WebSearchProvider, web_search_provider_factory
+from .host_provider import HostSearchProvider, HostSearchMailbox
+from .interfaces import HostSearchPending
 from .bootstrap import (
     ProviderDefinition,
     ProviderRegistry,
@@ -80,4 +82,5 @@ __all__ = [
     "WebEvidenceExecutor", "WebSearchProvider", "web_search_provider_factory",
     "CanonicalSource", "SourceHit", "ObservationRecord", "EvidenceLedger", "canonicalize_reference",
     "BudgetPolicy", "BudgetMeter",
+    "HostSearchProvider", "HostSearchMailbox", "HostSearchPending",
 ]

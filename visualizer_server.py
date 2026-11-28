@@ -11,8 +11,11 @@ replay source for the UI.  Real Codex work can POST event envelopes to
 from __future__ import annotations
 
 import json
+import gzip
 import math
 import random
+import re
+import uuid
 import threading
 import time
 from http import HTTPStatus
@@ -20,12 +23,68 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 from visualizer_bridge import normalize_event
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "visualizer"
+ARTIFACTS = ROOT / "artifacts"
+CAMPAIGN_LOCK = threading.Lock()
+REPLAY_LOCK = threading.Lock()
+REPLAY_CACHE = {}
+
+
+def replay_trace(directory):
+    path = directory / "trace.json"
+    signature = (str(path), path.stat().st_mtime_ns, path.stat().st_size)
+    with REPLAY_LOCK:
+        if REPLAY_CACHE.get("signature") == signature:
+            return REPLAY_CACHE["trace"]
+        trace = json.loads(path.read_text(encoding="utf-8"))
+        fields = ("nodes", "edges", "agents", "regions", "workflow", "traversal",
+                  "pheromone", "pheromone_routes", "providers", "bridge_links")
+        sections = {field: [] for field in fields}
+        indices = {field: {} for field in fields}
+        frames = []
+        for frame in trace.get("frames", []):
+            compact = {key: value for key, value in frame.items() if key not in sections}
+            references = {}
+            for field in fields:
+                if field not in frame:
+                    continue
+                value = frame[field]
+                identity = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                index = indices[field].get(identity)
+                if index is None:
+                    index = len(sections[field])
+                    indices[field][identity] = index
+                    sections[field].append(value)
+                references[field] = index
+            frames.append({**compact, "_refs": references})
+        result = {**trace, "frames": frames, "encoding": "shared-sections-v1", "sections": sections}
+        REPLAY_CACHE.update(signature=signature, trace=result)
+        return result
+
+
+def campaign_directory(run_id: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,120}", run_id):
+        raise ValueError("invalid campaign ID")
+    path = (ARTIFACTS / run_id).resolve()
+    if ARTIFACTS.resolve() not in path.parents or not (path / "campaign.json").is_file():
+        raise ValueError("campaign not found")
+    return path
+
+
+def campaign_index() -> list:
+    rows = []
+    for path in ARTIFACTS.glob("*/summary.json"):
+        if not (path.parent / "campaign.json").exists():
+            continue
+        value = json.loads(path.read_text(encoding="utf-8"))
+        rows.append({**{key: value.get(key) for key in ("run_id", "goal", "source_mode", "stop_reason", "requests_used", "source_urls")},
+                     "updated_at": path.stat().st_mtime})
+    return sorted(rows, key=lambda row: row["updated_at"], reverse=True)
 
 
 class Hub:
@@ -129,8 +188,9 @@ def demo_frames(config: dict[str, Any]):
 
 
 def stream_demo(config: dict[str, Any]) -> None:
-    HUB.reset(f"RUN-CODEX-{int(time.time()) % 10000:04d}")
+    HUB.reset(f"DEMO-{int(time.time()) % 10000:04d}")
     for frame in demo_frames(config):
+        frame["source_mode"] = "demo"
         HUB.publish(frame)
         time.sleep(.12)
     with HUB.lock:
@@ -141,12 +201,56 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, fmt: str, *args: Any) -> None: return
 
-    def send_json(self, payload: Any, status: int = 200) -> None:
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
+
+    def send_json(self, payload: Any, status: int = 200, *, compress=False) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode()
-        self.send_response(status); self.send_header("Content-Type", "application/json; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.send_header("Access-Control-Allow-Origin", "*"); self.end_headers(); self.wfile.write(body)
+        compressed = compress and "gzip" in self.headers.get("Accept-Encoding", "")
+        if compressed:
+            body = gzip.compress(body, compresslevel=3)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            if compressed:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            pass
 
     def do_GET(self) -> None:
         path = urlparse(self.path).path
+        if path == "/api/campaigns":
+            return self.send_json({"campaigns": campaign_index()})
+        if path in ("/api/campaign", "/api/report", "/api/export"):
+            try:
+                directory = campaign_directory(parse_qs(urlparse(self.path).query).get("id", [""])[0])
+                if path == "/api/report":
+                    data = (directory / "report.md").read_bytes()
+                    self.send_response(200); self.send_header("Content-Type", "text/plain; charset=utf-8"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+                    return
+                def read(name, default):
+                    p = directory / name
+                    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
+                if path == "/api/export":
+                    trace = read("trace.json", {"frames": []})
+                    return self.send_json({**trace, "summary": read("summary.json", {}),
+                        "sources": read("sources.json", []), "actions": read("actions.json", []),
+                        "report": (directory / "report.md").read_text(encoding="utf-8")})
+                compact = parse_qs(urlparse(self.path).query).get("view") == ["replay"]
+                return self.send_json({"summary": read("summary.json", {}), "config": read("campaign.json", {}),
+                                       "sources": read("sources.json", []), "actions": read("actions.json", []),
+                                       "trace": replay_trace(directory) if compact and (directory / "trace.json").is_file()
+                                                else read("trace.json", {"frames": []})}, compress=compact)
+            except (ValueError, OSError) as exc:
+                return self.send_json({"error": str(exc)}, 404)
         if path == "/api/health": return self.send_json({"ok": True, "run_id": HUB.run_id, "running": HUB.running})
         if path == "/api/session":
             with HUB.lock: frames = HUB.frames[-120:]
@@ -177,7 +281,45 @@ class Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path; length = int(self.headers.get("Content-Length", "0")); raw = self.rfile.read(length) if length else b"{}"
         try: payload = json.loads(raw.decode("utf-8"))
         except json.JSONDecodeError: return self.send_json({"error": "invalid JSON"}, 400)
-        if path == "/api/run":
+        if not isinstance(payload, dict):
+            return self.send_json({"error": "JSON object is required"}, 400)
+        if path in ("/api/run", "/api/advance", "/api/control"):
+            if not CAMPAIGN_LOCK.acquire(blocking=False):
+                return self.send_json({"error": "campaign operation already running"}, 409)
+            try:
+                from search_domain.campaign import start, advance
+                if path == "/api/advance":
+                    result = advance(campaign_directory(str(payload.get("run_id", ""))))
+                elif path == "/api/control":
+                    from search_domain.workflow import control
+                    result = control(campaign_directory(str(payload.get("run_id", ""))),
+                        paused=payload.get("paused"), budgets=payload.get("budgets"),
+                        retry_action_id=payload.get("retry_action_id"), parameters=payload.get("parameters"))
+                else:
+                    # The browser creates a genuine mailbox run. Only the host
+                    # AI can execute its private web-search tool.
+                    goal = str(payload.get("goal", "")).strip()
+                    if not goal:
+                        raise ValueError("goal is required")
+                    config = {"mode": "active", "strategy": "traversal", "goal": goal, "agents": int(payload.get("agents", 6)),
+                              "epoch_actions": int(payload.get("epoch_actions", 12)), "request_budget": int(payload.get("request_budget", 12)),
+                              "read_budget": int(payload.get("read_budget", 24)),
+                              "tool_budget": int(payload.get("tool_budget", 32)),
+                              "step_size": int(payload.get("step_size", 1)),
+                              "density": int(payload.get("density", 3)),
+                              "precision": float(payload.get("precision", .5)),
+                              "pheromone_strength": float(payload.get("pheromone_strength", 1)),
+                              "evaporation": float(payload.get("evaporation", .1)),
+                              "max_results": 8, "context_tokens": 4096,
+                              "search_context": payload.get("search_context", {}),
+                              "routes": [{"id": "host-search", "facet": "topic", "queries": [goal]}]}
+                    result = start(ARTIFACTS / ("host_campaign_" + time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]), config)
+                return self.send_json({"ok": True, "summary": result}, 201 if path == "/api/run" else 200)
+            except (ValueError, KeyError, TypeError, OSError) as exc:
+                return self.send_json({"error": str(exc)}, 400)
+            finally:
+                CAMPAIGN_LOCK.release()
+        if path == "/api/demo":
             if HUB.running: return self.send_json({"ok": True, "run_id": HUB.run_id, "status": "already_running"})
             threading.Thread(target=stream_demo, args=(payload,), daemon=True).start(); return self.send_json({"ok": True, "status": "started"}, 202)
         if path == "/api/ingest":

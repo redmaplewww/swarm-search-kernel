@@ -84,6 +84,7 @@ class SearchLedger:
         agent_id: str | None = None,
         executor_id: str = "default-executor",
         independent_group: str | None = None,
+        observation_id: str | None = None,
     ) -> dict[str, Any]:
         result = verifier.verify(self.goal, observation)
         target = observation.connected_component or option.bridge_to
@@ -111,6 +112,7 @@ class SearchLedger:
             self.edges[target].add(option.component_id)
         source_references = list(dict.fromkeys(option.evidence_refs + observation.evidence_refs))
         self.evidence.record_observation(
+            observation_id=observation_id,
             option_id=option.option_id,
             source_references=source_references,
             agent_id=agent_id,

@@ -75,3 +75,31 @@ Agent 选择的策略是 `JS-eps1e-06-p2-cfl0.25`。它在 `N=160` 的实测 `L�
 ## 下一步策略空间
 
 当前结果支持的下一轮策略搜索应增加：高阶时间推进、通量分裂选择、特征/分量重构、正性 limiter、熵稳定通量和网格分辨率作为动作维度，并把 Euler shock tube、Shu–Osher、Taylor–Green vortex、低压和材料界面加入评估器。当前结果只证明了 Agent 策略层能在一个真实、可复现的 WENO 数值任务上执行组合决策，不能推出某个权重族在所有流体问题上普遍最优。
+
+## 迁移层复核（2026-10-25）
+
+本报告的初始实验使用的是封闭的 24 项静态候选。迁移层现已接入通用内核的开放域接口：24 项候选由 `seed-grid` provider 分批产生；首个实验结果提出 `frontier-probe` 新搜索策略；第二个 Agent 使用独立证据复核；共识提交后动态激活边界 provider，再产生 12 项未出现在种子网格中的候选（`epsilon=1e-14/1e-4`、`p=3`、`CFL=0.15/0.60`）。
+
+迁移后的真实运行产物位于 `artifacts/agent_strategy_weno_open_world_final/strategy_search_results.json`：
+
+- 声明种子候选：24；本轮 provider 实际产生并评估：32；
+- `seed-grid` 与 `frontier-probe` 均仍未 exhausted，游标搜索仍可继续；
+- 提案：1 个，已复核并提交；`domain_version=2`；无待处理提案；
+- 停止原因：`expansion_budget_exhausted`；
+- 当前预算前缀中的选择为 `Z-eps1e-07-p2-cfl0.138065-probe2`，只适用于当前标量平流实验和当前目标函数；
+- 前缀完整性：声明 32、执行 32、provider 产出 32；遗漏 0、意外 0、重复 0；`finite_prefix_complete=true`；全局 `complete=false`。
+
+这次迁移验证了“发现—复核—共识—版本化扩展—继续遍历”的接口链路，但前沿 provider 仍是有限的本地参数探针，不等同于已经覆盖 TENO、HWENO、Euler、MHD 或复杂网格等更高层策略域。
+
+## 无限开放域纠正（2026-10-26）
+
+上一版报告把有限的 12 项前沿探针耗尽误写成了完整遍历。该结论已撤销。当前 `frontier-probe` 已改为基于游标的无限候选流，不再返回 `exhausted=true`。搜索只能在明确预算下停止，并且 `coverage.complete` 在开放域中固定为 `false`。
+
+当前报告中的完整性字段含义为：
+
+- `finite_prefix_complete=true`：本轮已经生成的候选前缀全部执行且无遗漏；
+- `all_providers_exhausted=false`：仍存在未探索的开放边界；
+- `stop_reason_is_budget=true`：本轮因预算停止；
+- `complete=false`：不对无限策略空间作全局遍历声称。
+
+因此，有限步运行只能给出“已探索前缀的完整性”和边际收益变化，不能给出无限策略域的终局完整性证明。

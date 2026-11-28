@@ -392,6 +392,106 @@ class SwarmSearchTests(unittest.TestCase):
         self.assertEqual(report.stop_reason, "expansion_routes_paused")
         self.assertFalse(ledger.options)
 
+    def test_provider_rounds_give_each_route_a_turn_before_repeating(self):
+        ledger = self.make_ledger(bounded=False)
+        coordinator = SwarmCoordinator(
+            ledger,
+            [AgentState(f"agent-{index}") for index in range(6)],
+        )
+        provider_ids = [f"source-{index}" for index in range(7)]
+
+        def provider_factory(provider_id):
+            def provider(region, cursor, agent, shared):
+                return ExpansionBatch(
+                    cursor=SearchCursor(
+                        provider_id, mode="page", offset=cursor.offset + 1
+                    ),
+                    progress=True,
+                )
+            return provider
+
+        providers = {provider_id: provider_factory(provider_id) for provider_id in provider_ids}
+        engine = SwarmSearchEngine(
+            ledger,
+            {},
+            lambda option, goal: Observation(False, [], 0.0),
+            coordinator,
+            providers=providers,
+            provider_map={"root": provider_ids},
+            expansion_only=True,
+            max_rounds=20,
+            max_steps=1000,
+            max_expansions=120,
+            zero_yield_patience=100,
+        )
+
+        report = engine.run()
+
+        attempts = [
+            report.expansion_stats[f"root::{provider_id}"]["attempts"]
+            for provider_id in provider_ids
+        ]
+        self.assertEqual(sum(attempts), 120)
+        self.assertLessEqual(max(attempts) - min(attempts), 1)
+
+    def test_provider_yield_weight_changes_allocation_only_slightly(self):
+        ledger = self.make_ledger(bounded=False)
+        coordinator = SwarmCoordinator(
+            ledger,
+            [AgentState("agent-a"), AgentState("agent-b")],
+        )
+        provider_ids = ["productive", "quiet-a", "quiet-b"]
+        calls = {provider_id: 0 for provider_id in provider_ids}
+
+        def provider_factory(provider_id):
+            def provider(region, cursor, agent, shared):
+                calls[provider_id] += 1
+                options = []
+                if provider_id == "productive":
+                    options.append(Option(
+                        f"productive-{calls[provider_id]}",
+                        region.region_id,
+                        "new source",
+                    ))
+                return ExpansionBatch(
+                    options=options,
+                    cursor=SearchCursor(
+                        provider_id, mode="page", offset=cursor.offset + 1
+                    ),
+                    progress=True,
+                )
+            return provider
+
+        providers = {provider_id: provider_factory(provider_id) for provider_id in provider_ids}
+        engine = SwarmSearchEngine(
+            ledger,
+            {},
+            lambda option, goal: Observation(False, [], 0.0),
+            coordinator,
+            providers=providers,
+            provider_map={"root": provider_ids},
+            expansion_only=True,
+            max_rounds=30,
+            max_steps=1000,
+            max_expansions=60,
+            zero_yield_patience=100,
+        )
+
+        report = engine.run()
+
+        attempts = {
+            provider_id: report.expansion_stats[f"root::{provider_id}"]["attempts"]
+            for provider_id in provider_ids
+        }
+        self.assertGreater(attempts["productive"], attempts["quiet-a"])
+        self.assertGreater(attempts["productive"], attempts["quiet-b"])
+        self.assertLessEqual(max(attempts.values()) / min(attempts.values()), 1.3)
+        weights = [
+            route["allocation_weight"]
+            for route in report.fairness["routes"].values()
+        ]
+        self.assertTrue(all(0.9 <= weight <= 1.1 for weight in weights))
+
     def test_empty_pages_preserve_cursor_and_expansion_budget(self):
         def provider(region, cursor, agent, shared):
             return ExpansionBatch(cursor=SearchCursor("pages", offset=cursor.offset + 100))

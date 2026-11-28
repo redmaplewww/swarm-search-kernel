@@ -1,0 +1,211 @@
+[
+  {
+    "title": "MeLM, a generative pretrained language modeling framework that solves forward and inverse mechanics problems",
+    "authors": ["Markus J. Buehler"],
+    "year": 2023,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2306.17525",
+    "source_type": "arXiv preprint",
+    "evidence": "多模态力学语言模型处理正问题/逆问题、材料微结构和设计任务；是LLM进入力学建模的早期先导。",
+    "relation": "时间线起点，展示生成式语言模型在力学建模中的可行性，但尚非工具调用Agent。",
+    "institution_region": "MIT（作者主页/项目线索）"
+  },
+  {
+    "title": "MechGPT, a language-based strategy for mechanics and materials modeling that connects knowledge across scales, disciplines and modalities",
+    "authors": ["Markus J. Buehler"],
+    "year": 2023,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2310.10445",
+    "source_type": "arXiv preprint",
+    "evidence": "微调13B–70B模型，结合本体知识图和RAG，支持力学/材料知识检索、假设生成及代码执行。",
+    "relation": "将领域微调、知识图谱和多Agent设想引入力学，为后续MechAgents铺垫。",
+    "institution_region": "MIT"
+  },
+  {
+    "title": "Generative retrieval-augmented ontologic graph and multi-agent strategies for interpretive large language model-based materials design",
+    "authors": ["Markus J. Buehler"],
+    "year": 2023,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2310.19998",
+    "source_type": "arXiv preprint",
+    "evidence": "以MechGPT为基础，采用RAG本体图和多Agent，自动生成/执行仿真代码并从DFT主动学习中产生数据。",
+    "relation": "展示知识图谱、RAG和多Agent协作在材料/力学设计中的早期方法谱系。",
+    "institution_region": "MIT"
+  },
+  {
+    "title": "MechAgents: Large language model multi-agent collaborations can solve mechanics problems, generate new data, and integrate knowledge",
+    "authors": ["Bo Ni", "Markus J. Buehler"],
+    "year": 2024,
+    "venue": "Extreme Mechanics Letters 67, 102131",
+    "doi_or_url": "https://doi.org/10.1016/j.eml.2024.102131 (arXiv:2311.08166)",
+    "source_type": "期刊论文+arXiv",
+    "evidence": "AutoGen组织Coder/Executor及规划、建模、批评等Agent；在线性/超弹性有限元中写代码、执行、自纠错和结果分析。",
+    "relation": "计算力学Agent领域标志性首批期刊论文，确立多Agent+FEM闭环范式。",
+    "institution_region": "MIT，美国"
+  },
+  {
+    "title": "Large Language Model Agent as a Mechanical Designer",
+    "authors": ["Yayati Jadhav", "Amir Barati Farimani"],
+    "year": 2024,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2404.17525",
+    "source_type": "arXiv preprint",
+    "evidence": "LLM与FEM模块形成设计—评分反馈循环，在桁架设计中按自然语言约束迭代优化，约90%约束满足成功率（随约束变化）。",
+    "relation": "把Agent从求解器脚本生成扩展到力学设计优化。",
+    "institution_region": "美国（作者在CMU/相关机构，需以论文版本为准）"
+  },
+  {
+    "title": "Optimizing Collaboration of LLM based Agents for Finite Element Analysis",
+    "authors": ["Chuan Tian", "Yilei Zhang"],
+    "year": 2024,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2408.13406",
+    "source_type": "arXiv preprint",
+    "evidence": "AutoGen下比较40次随机运行的角色配置；线弹性FEM显示明确分工比单纯增加Agent数量更重要。",
+    "relation": "提供Agent编排/角色消融证据，关注协作结构而非单模型能力。",
+    "institution_region": "未在检索摘要中稳定显示"
+  },
+  {
+    "title": "MetaOpenFOAM: an LLM-based multi-agent framework for CFD",
+    "authors": ["Yuxuan Chen", "Xu Zhu", "Hua Zhou", "Zhuyin Ren"],
+    "year": 2024,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2407.21320",
+    "source_type": "arXiv preprint",
+    "evidence": "MetaGPT流水线分解网格预处理/求解等子任务，LangChain+RAG检索OpenFOAM教程；8个CFD任务平均通过率85%、约$0.22/测试。",
+    "relation": "CFD方向早期多Agent+RAG代表，证明自然语言到求解器流程自动化，但基准规模小。",
+    "institution_region": "中国团队信号（作者/机构需以论文全文核验）"
+  },
+  {
+    "title": "OpenFOAMGPT: a RAG-Augmented LLM Agent for OpenFOAM-Based Computational Fluid Dynamics",
+    "authors": ["Sandeep Pandey", "Ran Xu", "Wenkang Wang", "Xu Chu"],
+    "year": 2025,
+    "venue": "Physics of Fluids 37(3), DOI 10.1063/5.0257555",
+    "doi_or_url": "https://doi.org/10.1063/5.0257555 (arXiv:2501.06327)",
+    "source_type": "期刊论文+arXiv",
+    "evidence": "GPT-4o/o1、RAG教程库和迭代错误修正；覆盖多相流、传热、RANS/LES及代码迁移；RAG使复杂案例可运行，但作者强调人类监督和性能波动。",
+    "relation": "工具调用、检索增强和错误反馈闭环的CFD基准工作。",
+    "institution_region": "德国/英国/中国合作（作者跨University of Stuttgart、Exeter等）"
+  },
+  {
+    "title": "OpenFOAMGPT 2.0: end-to-end, trustworthy automation for computational fluid dynamics",
+    "authors": ["Jingsen Feng", "Ran Xu", "Xu Chu"],
+    "year": 2025,
+    "venue": "arXiv",
+    "doi_or_url": "https://arxiv.org/abs/2504.19338",
+    "source_type": "arXiv preprint",
+    "evidence": "预处理、提示生成、模拟器、后处理四Agent；Poiseuille、多相多孔介质和气动案例超过450次模拟，论文报告100%成功/可复现率。",
+    "relation": "端到端CFD多Agent和可复现性声明的代表；需注意案例与独立基准仍有限。",
+    "institution_region": "University of Exeter/合作团队"
+  },
+  {
+    "title": "FEABench: Evaluating Language Models on Multiphysics Reasoning Ability",
+    "authors": ["Nayantara Mudur", "Hao Cui", "Subhashini Venugopalan", "Paul Raccuglia", "Michael P. Brenner", "Peter Norgaard"],
+    "year": 2025,
+    "venue": "arXiv:2504.06260 / NeurIPS 2024 workshops",
+    "doi_or_url": "https://arxiv.org/abs/2504.06260",
+    "source_type": "arXiv benchmark paper",
+    "evidence": "FEABench Gold 15个手工核验题+Large 200题；Agent通过COMSOL Java API、执行反馈多轮改进；最佳策略API可执行率88%。",
+    "relation": "把工程仿真Agent评测从案例演示推进到可量化基准，是可靠性研究关键来源。",
+    "institution_region": "Google Research/美国"
+  },
+  {
+    "title": "AutoFEA: Enhancing AI Copilot by Integrating Finite Element Analysis Using Large Language Models with Graph Neural Networks",
+    "authors": ["Shifu Hou", "Rick Johnson", "Ramandeep Makhija", "Lingwei Chen", "Yanfang Ye"],
+    "year": 2025,
+    "venue": "Proceedings of AAAI 39(22), 24078–24085",
+    "doi_or_url": "https://doi.org/10.1609/aaai.v39i22.34582",
+    "source_type": "AAAI conference paper",
+    "evidence": "512个FEA项目数据；GCN-Transformer链路预测检索+分步规划+LLM代码生成+CalculiX执行，目标是降低幻觉并提高输入文件成功率。",
+    "relation": "知识图/结构化检索与FEM代码生成融合的代表性会议论文。",
+    "institution_region": "University of Notre Dame、Wright State，美国"
+  },
+  {
+    "title": "A status quo investigation of large-language models for cost-effective computational fluid dynamics automation with OpenFOAMGPT",
+    "authors": ["Wenkang Wang", "Ran Xu", "Jingsen Feng", "Qingfu Zhang", "Sandeep Pandey", "Xu Chu"],
+    "year": 2025,
+    "venue": "Theoretical & Applied Mechanics Letters 15(6), 100623",
+    "doi_or_url": "https://doi.org/10.1016/j.taml.2025.100623",
+    "source_type": "期刊论文",
+    "evidence": "比较多种LLM及本地QwQ-32B；复杂设置零样本常失败，小模型在复杂求解器文件上困难，边界条件/关键词仍需专家监督。",
+    "relation": "对OpenFOAMGPT性能、成本和局限的独立/后续状态评估，支撑风险判断。",
+    "institution_region": "北航（中国）、University of Stuttgart（德国）、University of Exeter（英国）、TU Ilmenau（德国）"
+  },
+  {
+    "title": "Large language model-empowered next-generation computer-aided engineering",
+    "authors": ["Jiachen Guo", "Chanwook Park", "Dong Qian", "Thomas J. R. Hughes", "Wing Kam Liu"],
+    "year": 2026,
+    "venue": "Computer Methods in Applied Mechanics and Engineering 450, 118591",
+    "doi_or_url": "https://doi.org/10.1016/j.cma.2025.118591 (arXiv:2509.11447)",
+    "source_type": "期刊论文+arXiv",
+    "evidence": "提出LLM-CAE Agent四模块（分析文件、工具、在线资源、上下文）；用MCP工具自动推导/编码/验证无数据降阶TAPS求解器，覆盖磁静力、弹性、非线性PDE和高维热传导。",
+    "relation": "把Agent从脚本生成提升到CAE数学推导、代码重构及验证工作流。",
+    "institution_region": "美国/韩国合作信号（作者来自Northwestern/相关机构，按论文元数据核验）"
+  },
+  {
+    "title": "A self-correcting multi-agent LLM framework for language-based physics simulation and explanation (MCP-SIM)",
+    "authors": ["Donggeun Park", "Hyeonbin Moon", "Seunghwa Ryu"],
+    "year": 2026,
+    "venue": "npj Artificial Intelligence 2, 10",
+    "doi_or_url": "https://doi.org/10.1038/s44387-025-00057-z",
+    "source_type": "Nature期刊论文（2026-01-20在线）",
+    "evidence": "输入澄清、代码生成、错误诊断、解释Agent共享持久记忆；12项线性弹性、传热、流动、热机耦合、压电、相场断裂任务报告100%成功。",
+    "relation": "面向歧义/多语言自然语言仿真的记忆协调、自纠错与解释范式。",
+    "institution_region": "KAIST，韩国"
+  },
+  {
+    "title": "CFDAgent: A Language-Guided, Zero-Shot Multi-Agent System for Complex Flow Simulation",
+    "authors": ["Zhaoyue Xu"],
+    "year": 2025,
+    "venue": "arXiv:2507.23693 / Chalmers publication",
+    "doi_or_url": "https://doi.org/10.48550/arXiv.2507.23693",
+    "source_type": "arXiv preprint/机构论文页",
+    "evidence": "预处理Agent从文本/图像/几何生成表面网格，求解Agent配置浸入边界流求解器，后处理Agent做定量图和渲染；面向零样本复杂流。",
+    "relation": "多模态输入、网格—求解—后处理流水线的CFD扩展。",
+    "institution_region": "Chalmers University of Technology，瑞典"
+  },
+  {
+    "title": "Towards Scientific Intelligence: A Survey of LLM-based Scientific Agents",
+    "authors": ["Shuo Ren", "Can Xie", "Pu Jian", "Zhenjiang Ren", "Chunlin Leng", "Jiajun Zhang"],
+    "year": 2025,
+    "venue": "arXiv:2503.24047",
+    "doi_or_url": "https://doi.org/10.48550/arXiv.2503.24047",
+    "source_type": "综述/arXiv",
+    "evidence": "系统梳理科学Agent的架构、工具、记忆、规划、验证、基准及伦理，覆盖假设生成、实验设计、数据分析和仿真。",
+    "relation": "提供跨学科科学智能体分类框架，用于将计算力学工作定位在工具编排和验证密集型科学Agent分支。",
+    "institution_region": "中国科学院自动化所/中国科学院大学/武汉AI研究"
+  },
+  {
+    "title": "The rise of self-driving labs in chemical and materials sciences",
+    "authors": ["Eugenia Kumacheva et al."],
+    "year": 2023,
+    "venue": "Nature Synthesis 2, 483–492",
+    "doi_or_url": "https://doi.org/10.1038/s44160-022-00231-0",
+    "source_type": "Nature综述",
+    "evidence": "综述数据科学、实验自动化和机器人整合形成自驱实验室，讨论材料发现中的闭环实验。",
+    "relation": "为计算仿真Agent与自动化实验/材料发现闭环提供领域背景；非计算力学专文。",
+    "institution_region": "国际综述"
+  },
+  {
+    "title": "Autonomous chemical research with large language models (Coscientist)",
+    "authors": ["K. Huang et al."],
+    "year": 2023,
+    "venue": "Nature 624, 570–578",
+    "doi_or_url": "https://doi.org/10.1038/s41586-023-06792-0",
+    "source_type": "Nature期刊论文",
+    "evidence": "多LLM智能体自主设计、规划并执行化学实验，连接文献、云实验室、液体处理和数据优化。",
+    "relation": "说明Agent已能闭环控制实验工具；可迁移到实验力学/材料表征，但物理仿真验证尚需专门基准。",
+    "institution_region": "美国/国际合作"
+  },
+  {
+    "title": "An automatic end-to-end chemical synthesis development platform powered by large language models",
+    "authors": ["作者团队见Nature Communications记录"],
+    "year": 2024,
+    "venue": "Nature Communications 15, 10160",
+    "doi_or_url": "https://doi.org/10.1038/s41467-024-54457-x",
+    "source_type": "Nature期刊论文",
+    "evidence": "六个专用Agent（文献侦察、实验设计、硬件执行、光谱分析、分离指导、结果解释）组成端到端合成平台。",
+    "relation": "展示科学实验Agent模块化分工和硬件执行，为仿真—实验协同提供范式参照。",
+    "institution_region": "国际合作"
+  }
+]

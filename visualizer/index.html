@@ -16,61 +16,61 @@
           <h1>搜索轨迹控制台</h1>
         </div>
       </div>
-      <div class="run-state"><i class="pulse-dot"></i><span id="connectionLabel">本地回放模式</span><span class="divider"></span><span id="runId">RUN–DEMO–07</span></div>
+      <div class="run-state"><i class="pulse-dot"></i><span id="connectionLabel">正在加载运行</span><span class="divider"></span><span id="runId">未选择运行</span></div>
       <div class="top-actions">
         <button class="icon-button" id="fitView" title="适配视图">⌖</button>
         <button class="ghost-button" id="exportJson">导出事件</button>
-        <button class="primary-button" id="runCodex">由 Codex 运行</button>
+        <button class="primary-button" id="runCodex">创建真实搜索</button>
       </div>
     </header>
 
     <main class="workspace">
       <aside class="control-rail panel">
-        <div class="panel-heading">
-          <div><span class="section-kicker">01 / CONFIGURE</span><h2>搜索配置</h2></div>
-          <span class="live-chip">LIVE</span>
-        </div>
-        <label class="field-label">目标陈述<textarea id="goalInput">在开放知识域中寻找可验证、可桥接的证据路径</textarea></label>
-        <div class="field-grid">
-          <label class="field-label">虫群个体<input id="agentsInput" type="number" min="2" max="18" value="6" /></label>
-          <label class="field-label">搜索轮次<input id="roundsInput" type="number" min="2" max="24" value="12" /></label>
-        </div>
-        <div class="field-grid">
-          <label class="field-label">证据阈值<input id="thresholdInput" type="number" min="0" max="1" value="0.70" step="0.01" /></label>
-          <label class="field-label">最大步数<input id="stepsInput" type="number" min="10" max="5000" value="240" /></label>
-        </div>
-        <div class="field-grid">
-          <label class="field-label">最小支持<input id="supportInput" type="number" min="1" max="8" value="2" /></label>
-          <label class="field-label">拓宽常数<input id="widenInput" type="number" min="0.1" max="8" value="2.0" step="0.1" /></label>
-        </div>
-        <label class="field-label">探索率 <output id="exploreValue">0.35</output><input id="exploreInput" type="range" min="0" max="1" value="0.35" step="0.01" /></label>
-        <label class="field-label">信息素衰减 <output id="decayValue">0.92</output><input id="decayInput" type="range" min="0.7" max="1" value="0.92" step="0.01" /></label>
-        <div class="switch-row"><div><strong>前沿探索</strong><small>允许未知边界继续展开</small></div><button class="switch on" data-setting="frontier" aria-pressed="true"><span></span></button></div>
-        <div class="switch-row"><div><strong>桥接验证</strong><small>独立证据达到阈值后连边</small></div><button class="switch on" data-setting="bridges" aria-pressed="true"><span></span></button></div>
-        <div class="switch-row"><div><strong>局部记忆</strong><small>在实体选择时惩罚重复路径</small></div><button class="switch on" data-setting="memory" aria-pressed="true"><span></span></button></div>
+        <div class="panel-heading"><div><span class="section-kicker">01 / CAMPAIGN</span><h2>真实搜索与回放</h2></div><span class="live-chip" id="modeLabel">等待加载</span></div>
+        <label class="field-label">已保存运行<select id="runSelect" aria-label="已保存运行"></select></label>
+        <div class="button-row"><button id="loadRun" class="ghost-button">加载运行</button><button id="advanceRun" class="ghost-button">恢复检查</button></div>
+        <button id="liveBridge" class="ghost-button">连接实时事件桥</button>
+        <label class="field-label">导入事件包<input id="importTrace" type="file" accept=".json,application/json" /></label>
+        <p class="help-text">真实搜索需要宿主 AI 执行待处理请求。恢复检查会读取已回填结果；浏览器本身不能调用宿主私有搜索。</p>
+        <details><summary>创建新的真实搜索</summary>
+          <label class="field-label">目标陈述<textarea id="goalInput" placeholder="输入要研究的问题"></textarea></label>
+          <label class="field-label">研究范围与边界<textarea id="scopeInput">金属与合金的原子、纳米和微观断裂机制。允许直接相关的微观实验、第一性原理和原子势验证。外延保持金属微观机制关联。</textarea></label>
+          <div class="field-grid"><label class="field-label">程序个体<input id="agentsInput" type="number" min="2" max="18" value="6" /></label><label class="field-label">每个 epoch 的动作数<input id="roundsInput" type="number" min="1" max="10000" value="12" /></label></div>
+          <label class="field-label">查询预算<input id="budgetInput" type="number" min="1" max="1000" value="18" /></label>
+          <label class="field-label">阅读预算<input id="readBudgetInput" type="number" min="1" max="1000" value="30" /></label>
+          <label class="field-label">工具总预算<input id="toolBudgetInput" type="number" min="1" value="48" /></label>
+          <div class="field-grid"><label class="field-label">外扩步长<input id="createStep" type="number" min="1" max="50" value="1" /></label><label class="field-label">每点采样密度<input id="createDensity" type="number" min="1" max="50" value="6" /></label></div>
+          <div class="field-grid"><label class="field-label">精度阈值<input id="createPrecision" type="number" min="0" max="1" step="0.05" value="0.5" /></label><label class="field-label">信息素避让强度<input id="createPheromone" type="number" min="0" max="100" step="0.1" value="1" /></label></div>
+          <p class="help-text">个体共享访问痕迹，分散探索不同前沿。步长按图层计，密度控制每点的采样请求。</p>
+        </details>
         <div class="rail-divider"></div>
-        <div class="legend-title">实体角色</div>
-        <div class="role-list">
-          <div><span class="role-dot scout"></span>Scout <small>边界侦察</small></div>
-          <div><span class="role-dot bridge"></span>Bridge <small>跨域连通</small></div>
-          <div><span class="role-dot auditor"></span>Auditor <small>证据复核</small></div>
-          <div><span class="role-dot forager"></span>Forager <small>高收益采样</small></div>
-        </div>
-        <div class="rail-footer"><span class="tiny-grid"></span><span>事件桥已就绪</span><code>POST /api/ingest</code></div>
+        <div class="subheading">最终运行摘要</div><div id="campaignSummary" class="help-text">尚未加载</div>
+        <div class="subheading">当前事件 · 路由与预算</div><pre id="routeDetail" class="data-block"></pre>
+        <div class="subheading">待宿主处理</div><div id="pendingList" class="help-text">无</div>
+        <div class="rail-divider"></div><button id="demoRun" class="ghost-button">打开合成演示（非研究结果）</button>
+        <div id="errorBox" role="alert" class="error-box" hidden></div>
       </aside>
 
       <section class="stage panel">
         <div class="stage-toolbar">
           <div><span class="section-kicker">02 / OBSERVE</span><h2>共享搜索空间</h2></div>
-          <div class="stage-stats"><span><b id="roundStat">R 01</b><small>当前轮次</small></span><span><b id="stepStat">000</b><small>执行步数</small></span><span><b id="coverageStat">18%</b><small>覆盖度</small></span></div>
+          <div class="stage-stats"><span><b id="roundStat">R 01</b><small>当前轮次</small></span><span><b id="stepStat">000</b><small>执行步数</small></span><span><b id="coverageStat">0%</b><small id="coverageLabel">义务覆盖</small></span></div>
         </div>
         <div class="canvas-wrap">
           <canvas id="swarmCanvas" aria-label="虫群搜索空间动画"></canvas>
           <div id="nodeOverlay" class="node-overlay" aria-label="可点击搜索节点"></div>
-          <div class="canvas-hud hud-top-left"><span class="hud-symbol">◌</span><span>PHEROMONE FIELD</span></div>
-          <div class="canvas-hud hud-top-right"><span class="legend-line cyan"></span>已验证路径 <span class="legend-line yellow"></span>前沿候选 <span class="legend-line violet"></span>桥接提案</div>
+          <div class="canvas-hud hud-top-left"><span class="hud-symbol">◌</span><span id="layoutLabel">真实状态 · 布局坐标非语义距离</span></div>
+          <div class="canvas-hud hud-top-right" id="fieldLegend"><span class="legend-line cyan"></span>主题证据核验 <span class="legend-line yellow"></span>前沿候选 <span class="legend-line violet"></span>桥接提案</div>
           <div class="canvas-hud hud-bottom-left"><span class="coord-label">X</span><span id="coordX">0.00</span><span class="coord-label">Y</span><span id="coordY">0.00</span></div>
           <div class="canvas-hud hud-bottom-right"><span class="mini-status"></span><span id="canvasStatus">等待事件流</span></div>
+        </div>
+        <div id="keyframes" class="button-row" aria-label="过程关键帧"></div>
+        <div id="pheromoneLegend" class="pheromone-legend" hidden>
+          <label><input id="showPheromone" type="checkbox" checked> 信息素</label>
+          <span class="pheromone-scale"></span><span>τ 0 → 1 → 2+</span>
+          <label><input id="showRoutes" type="checkbox" checked> 选中个体关联路径</label>
+          <label><input id="showOutward" type="checkbox"> 全部扩域箭头</label>
+          <small>实心点为完成位置，方框为等待目标。连线经过的中间点单独计访问。</small>
         </div>
         <div class="transport">
           <button class="transport-button" id="playToggle" title="播放/暂停">▶</button>
@@ -82,17 +82,72 @@
       </section>
 
       <aside class="inspector panel">
-        <div class="panel-heading"><div><span class="section-kicker">03 / INSPECT</span><h2>状态透镜</h2></div><span class="inspect-id" id="selectedId">SWARM / 06</span></div>
-        <div class="metric-grid"><div class="metric-card"><span>信息素节点</span><strong id="pheromoneStat">0</strong><em>共享记忆</em></div><div class="metric-card"><span>前沿候选</span><strong id="frontierStat">0</strong><em>待探索</em></div><div class="metric-card"><span>桥接边</span><strong id="bridgeStat">0</strong><em>已连通</em></div><div class="metric-card"><span>未知边界</span><strong id="boundaryStat">82%</strong><em>剩余质量</em></div></div>
-        <div class="inspector-section"><div class="subheading"><span>实体状态</span><span id="entityCount">6 online</span></div><div id="agentList" class="agent-list"></div></div>
-        <div class="inspector-section selected-entity"><div class="subheading"><span>选中实体</span><span id="selectedRole" class="role-tag">SCOUT</span></div><div class="entity-summary"><div class="entity-orb" id="entityOrb"></div><div><strong id="selectedAgent">scout-01</strong><p id="selectedAction">正在探测 unknown boundary</p></div></div><div class="energy-line"><span>能量</span><div><i id="energyBar" style="width:78%"></i></div><b id="energyValue">0.78</b></div><div class="mini-facts"><span><small>局部记忆</small><b id="memoryValue">14</b></span><span><small>访问节点</small><b id="visitValue">28</b></span><span><small>发现</small><b id="discoverValue">4</b></span></div></div>
+        <div class="panel-heading"><div><span class="section-kicker">03 / INSPECT</span><h2>状态透镜</h2></div><span class="inspect-id" id="selectedId">SWARM / 00</span></div>
+        <div class="metric-grid"><div class="metric-card"><span>信息素节点</span><strong id="pheromoneStat">0</strong><em>共享记忆</em></div><div class="metric-card"><span>前沿候选</span><strong id="frontierStat">0</strong><em>待探索</em></div><div class="metric-card"><span>桥接边</span><strong id="bridgeStat">0</strong><em>已连通</em></div><div class="metric-card"><span>未知边界</span><strong id="boundaryStat">0%</strong><em>边界启发值</em></div></div>
+        <div class="inspector-section"><div class="subheading"><span>实体状态</span><span id="entityCount">0 online</span></div><div id="agentList" class="agent-list"></div></div>
+        <div class="inspector-section selected-entity"><div class="subheading"><span>选中实体</span><span id="selectedRole" class="role-tag">SCOUT</span></div><div class="entity-summary"><div class="entity-orb" id="entityOrb"></div><div><strong id="selectedAgent">未选择</strong><p id="selectedAction">等待状态</p></div></div><div class="energy-line"><span>能量</span><div><i id="energyBar" style="width:78%"></i></div><b id="energyValue">0</b></div><div class="mini-facts"><span><small>局部记忆</small><b id="memoryValue">0</b></span><span><small>访问节点</small><b id="visitValue">0</b></span><span><small>发现</small><b id="discoverValue">0</b></span></div></div>
         <div class="inspector-section point-section"><div class="subheading"><span>搜索点详情</span><span id="pointState" class="signal-live"><i></i> 点击节点</span></div><div id="pointDetail" class="point-detail empty"><span class="point-cross">＋</span><p>点击空间中的节点，查看 AI 在这里执行了什么。</p></div></div>
         <div class="inspector-section"><div class="subheading"><span>最近信号</span><span class="signal-live"><i></i> STREAM</span></div><div id="eventList" class="event-list"></div></div>
       </aside>
     </main>
 
-    <footer class="bottom-console panel"><div class="console-label"><span class="section-kicker">04 / TRACE</span><strong>运行轨迹</strong></div><div class="trace-ticks" id="traceTicks"></div><div class="console-summary"><span class="summary-dot cyan"></span><span id="traceSummary">等待 Codex 事件</span><button id="clearTrace" class="text-button">清除</button></div></footer>
+    <section class="results-panel panel" id="traversalPanel" hidden>
+      <div class="panel-heading"><div><span class="section-kicker">TRAVERSAL / 从原点外扩</span><h2>位置、前沿与未访问区域</h2></div></div>
+      <p id="traversalSummary" class="help-text"></p>
+      <p id="researchScope" class="help-text"></p>
+      <section id="aiSearchPanel" tabindex="-1" hidden>
+        <h3>AI 搜索判断</h3>
+        <p id="aiQueryDecision" class="help-text"></p>
+        <p id="aiSelectionReason" class="help-text"></p>
+        <div id="aiWorkGroups" class="query-history"></div>
+        <div class="table-scroll"><table><thead><tr><th>候选</th><th>论文标识</th><th>AI 选择</th><th>相关性</th><th>依据</th></tr></thead><tbody id="aiSearchRows"></tbody></table></div>
+      </section>
+      <div id="coverageBreakdown" class="coverage-breakdown"></div>
+      <p class="help-text">各指标以已发现主题或来源为分母。图外空间总量和漏检率尚无法测量。方向由原点主题及其关系分支表示，交叉关系保留，直连原点来源单独成组。</p>
+      <div class="table-scroll"><table><thead><tr><th>方向</th><th>已搜索主题</th><th>来源读取尝试</th><th>受阻来源</th></tr></thead><tbody id="branchRows"></tbody></table></div>
+      <section id="decisionPanel" class="decision-panel">
+        <h3>为什么选择这个点</h3>
+        <p id="decisionSummary" class="help-text"></p>
+        <p id="decisionGates" class="help-text"></p>
+        <div id="decisionContributions" class="decision-contributions" hidden></div>
+        <div class="table-scroll"><table class="decision-table"><thead><tr><th>候选与个体</th><th>信息素惩罚</th><th>距离惩罚</th><th>方向占用</th><th>目标层</th><th>访问受阻</th><th>记忆</th><th>工作量</th><th>总分</th></tr></thead><tbody id="decisionRows"></tbody></table></div>
+        <p class="help-text">总分越高越优先，同分按入队序号、个体编号排序。每四次选择优先处理最早任务。信息素为当前点的访问抑制量，每完成动作沉积 1，再按蒸发率衰减。查询和 URL 去重独立执行。候选未访问时信息素通常都为 0，其余评分项继续区分候选。</p>
+      </section>
+      <p class="help-text">下面记录跨维度探索的提议和实际搜索。图上的 D 层仅表示关系跳数。</p>
+      <div class="field-grid traversal-controls">
+        <label class="field-label">步长 · 外扩层数<input id="traversalStep" type="number" min="1" max="50" /></label>
+        <label class="field-label">密度 · 每点请求数<input id="traversalDensity" type="number" min="1" max="50" /></label>
+        <label class="field-label">精度阈值<input id="traversalPrecision" type="number" min="0" max="1" step="0.05" /></label>
+        <label class="field-label">信息素避让强度<input id="traversalStrength" type="number" min="0" max="100" step="0.1" /></label>
+        <label class="field-label">每动作蒸发率<input id="traversalEvaporation" type="number" min="0" max="1" step="0.05" /></label>
+        <button id="applyTraversal" class="ghost-button">应用遍历参数</button>
+      </div>
+      <p class="help-text">层数按当前发现图的最短关系跳数计。新参数用于后续调度和新请求。各层待访点保留在前沿。</p>
+      <div class="table-scroll"><table><thead><tr><th>距原点层数</th><th>已发现</th><th>已访问</th><th>仍待访问</th></tr></thead><tbody id="shellRows"></tbody></table></div>
+      <details><summary>查看全部展开方向与个体访问顺序</summary><div id="outwardMoves" class="query-history"></div><div id="walkerPaths" class="query-history"></div></details>
+    </section>
+    <section class="results-panel panel" id="workflowPanel" hidden>
+      <div class="panel-heading"><div><span class="section-kicker">04 / ACTIVE WORKFLOW</span><h2>动作调度与主动扩域</h2></div><div class="button-row"><button id="pauseWorkflow" class="ghost-button">暂停</button><button id="resumeWorkflow" class="ghost-button">继续推进</button></div></div>
+      <p id="workflowSummary" class="help-text"></p>
+      <div class="button-row"><label>追加额度类别 <select id="budgetKind"><option value="read_budget">阅读</option><option value="request_budget">搜索</option><option value="expansion_budget">邻域展开</option><option value="plan_budget">规划</option><option value="review_budget">提案复核</option><option value="challenge_budget">反证</option><option value="tool_budget">工具总额度</option></select></label><label>累计上限 <input id="budgetLimit" type="number" min="1" value="24" /></label><button id="updateBudget" class="ghost-button">更新额度</button></div>
+      <details open><summary>当前事件的能力效果与结论</summary><div id="effectList" class="query-history"></div><div id="claimList" class="query-history"></div></details>
+      <details open><summary>最近查询的实际层级与新增量</summary><div id="queryFeedbackList"></div></details>
+      <details><summary>当前事件的提案与来源关系</summary><p class="help-text">域轮廓为布局分组。蓝色虚线表示来源关系，粉色虚线表示挑战证据。URL 别名可能合并到同一节点。</p><div id="proposalList" class="query-history"></div><div id="relationList" class="query-history"></div></details>
+      <details open><summary>最终动作队列</summary><div class="filter-bar"><select id="actionFilter"><option value="all">全部动作</option><option value="waiting_external">等待宿主</option><option value="deferred">额度待续</option><option value="failed">失败</option><option value="completed">已完成</option></select><span id="actionCount"></span></div><div class="table-scroll"><table><thead><tr><th>动作与依赖</th><th>状态</th><th>执行内容与错误</th></tr></thead><tbody id="actionRows"></tbody></table></div></details>
+    </section>
+    <section class="results-panel panel">
+      <div class="panel-heading"><div><span class="section-kicker">04 / EVIDENCE</span><h2>最终来源与文字汇报</h2></div><a id="reportLink" class="ghost-button" target="_blank" rel="noopener">打开文字报告</a></div>
+      <p class="help-text">下表为最终导出结果；上方时间轴展示当时状态。已核验仅指主题相关性及证据摘录，不代表科学结论已复现。</p>
+      <div class="filter-bar"><input id="sourceSearch" placeholder="搜索标题、来源、查询或结论" aria-label="筛选来源" /><select id="sourceFilter" aria-label="复核状态"><option value="all">全部来源</option><option value="relevant">相关复核</option><option value="irrelevant">已排除</option><option value="uncertain">不确定 / 受阻</option><option value="pending">待读取</option></select><span id="sourceCount"></span></div>
+      <div class="table-scroll"><table><thead><tr><th>来源 / 查询</th><th>复核状态</th><th>证据与结果</th></tr></thead><tbody id="sourceRows"></tbody></table></div>
+      <details><summary>查询与扩展记录</summary><div id="queryHistory" class="query-history"></div></details>
+      <details><summary>查看完整文字报告</summary><pre id="reportText" class="report-text">加载后显示</pre></details>
+      <details><summary>当前事件原始数据</summary><pre id="eventDetail" class="data-block"></pre></details>
+    </section>
+
+    <footer class="bottom-console panel"><div class="console-label"><span class="section-kicker">05 / TRACE</span><strong>运行轨迹</strong></div><div class="trace-ticks" id="traceTicks"></div><div class="console-summary"><span class="summary-dot cyan"></span><span id="traceSummary">等待 Codex 事件</span><button id="clearTrace" class="text-button">清除</button></div></footer>
   </div>
   <script src="/visualizer/app.js" defer></script>
+  <script src="/visualizer/campaign-ui.js" defer></script>
 </body>
 </html>

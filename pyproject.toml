@@ -11,5 +11,15 @@ requires-python = ">=3.10"
 dependencies = []
 
 [tool.setuptools]
-packages = ["search_domain"]
 py-modules = ["agent_search", "agent_strategy_search"]
+
+[tool.setuptools.packages.find]
+include = ["search_domain*"]
+
+[tool.setuptools.package-data]
+search_domain = ["data/search_memory/*.json", "data/search_memory/types/*.json"]
+"search_domain._vendor.ukb" = ["VERSION", "PROVENANCE.json", "data/seed/*.json", "data/seed/types/*.json"]
+"search_domain._vendor.ukb.ukb.core" = ["schema.sql"]
+
+[tool.pytest.ini_options]
+norecursedirs = ["artifacts", ".git", ".venv", "venv", "node_modules", "build", "dist", "*.egg"]

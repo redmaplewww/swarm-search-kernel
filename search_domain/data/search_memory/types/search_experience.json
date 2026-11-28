@@ -1,0 +1,98 @@
+{
+  "type_id": "search_experience",
+  "label": "搜索策略效果比较",
+  "description": "搜索策略效果比较，运行来源和知识审批分别记录",
+  "spec": {
+    "tier": "entry",
+    "fields": {
+      "record_id": {
+        "kind": "text",
+        "required": true
+      },
+      "scope_id": {
+        "kind": "text",
+        "required": true
+      },
+      "strategy_id": {
+        "kind": "text",
+        "required": true
+      },
+      "strategy_version": {
+        "kind": "text",
+        "required": true
+      },
+      "attempts": {
+        "kind": "integer",
+        "required": true,
+        "min": 1
+      },
+      "tool_calls": {
+        "kind": "integer",
+        "required": true,
+        "min": 0
+      },
+      "new_sources": {
+        "kind": "integer",
+        "required": true,
+        "min": 0
+      },
+      "relevant_groups": {
+        "kind": "integer",
+        "required": true,
+        "min": 0
+      },
+      "failure_rate": {
+        "kind": "number",
+        "required": true,
+        "min": 0,
+        "max": 1
+      },
+      "duplicate_rate": {
+        "kind": "number",
+        "required": true,
+        "min": 0,
+        "max": 1
+      },
+      "attempt_ids": {
+        "kind": "list",
+        "item": {
+          "kind": "text"
+        },
+        "required": true
+      },
+      "context": {
+        "kind": "text",
+        "required": false
+      },
+      "estimated_cost_attempts": {
+        "kind": "integer",
+        "required": false,
+        "min": 0
+      }
+    },
+    "required_facets": [
+      "topic"
+    ],
+    "render": [
+      "record_id",
+      "scope_id",
+      "strategy_id",
+      "strategy_version",
+      "attempts",
+      "tool_calls",
+      "new_sources",
+      "relevant_groups",
+      "failure_rate",
+      "duplicate_rate",
+      "attempt_ids",
+      "context",
+      "estimated_cost_attempts"
+    ],
+    "review_checklist": [
+      "运行与回执可追溯",
+      "适用范围明确",
+      "统计与语义判断分别标记"
+    ],
+    "require_sources": true
+  }
+}

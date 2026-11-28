@@ -18,11 +18,12 @@ from typing import Any, Callable, Mapping, Optional
 def normalize_event(event: Mapping[str, Any], *, seq: int = 0) -> dict[str, Any]:
     """Map a kernel event to the UI's stable, additive event envelope."""
     kind = str(event.get("kind") or event.get("status") or "event")
-    status = str(event.get("status") or ("verified" if kind in {"observation_shared", "agent_moved"} else "frontier"))
+    status = str(event.get("status") or ("waiting" if kind == "host_search_requested" else "frontier"))
     return {
+        **dict(event),
         "seq": seq,
-        "round": int(event.get("round") or event.get("round_id") or 1),
-        "step": int(event.get("step") or seq),
+        "round": int(event.get("round", event.get("round_id", 0)) or 0),
+        "step": int(event.get("step", seq) or 0),
         "kind": kind,
         "status": status,
         "agent_id": event.get("agent_id") or event.get("source_agent") or "swarm",
@@ -30,7 +31,7 @@ def normalize_event(event: Mapping[str, Any], *, seq: int = 0) -> dict[str, Any]
         "component_id": event.get("component_id") or event.get("region_id"),
         "evidence_strength": float(event.get("evidence_strength") or 0),
         "coverage": float(event.get("coverage") or 0),
-        "reason": event.get("rationale") or event.get("notes") or kind,
+        "reason": event.get("reason") or event.get("rationale") or event.get("notes") or kind,
         "frontier": int(event.get("frontier") or 0),
         "bridges": int(event.get("bridges") or 0),
         "unknown_boundary": float(event.get("unknown_boundary") or 0),
@@ -76,12 +77,16 @@ class VisualizerEventBridge:
         event as a normal telemetry envelope.
         """
         payload = dict(event)
-        if coordinator is not None:
+        if coordinator is not None and ledger is not None:
+            from search_domain.telemetry import snapshot
+            for key, value in snapshot(coordinator, ledger).items():
+                payload.setdefault(key, value)
+        elif coordinator is not None:
             regions = list(getattr(coordinator, "regions", {}).values())
             def pos(key: str, index: int) -> dict[str, float]:
                 digest = hashlib.sha1(str(key).encode("utf-8")).digest()
                 return {"x": .12 + (digest[0] / 255) * .76, "y": .14 + (digest[1] / 255) * .72}
-            payload.setdefault("nodes", [{"id": r.region_id, **pos(r.region_id, i), "kind": "verified" if getattr(r, "confidence", 0) >= .7 else "frontier"} for i, r in enumerate(regions)])
+            payload.setdefault("nodes", [{"id": r.region_id, **pos(r.region_id, i), "kind": "frontier", "status": "unverified"} for i, r in enumerate(regions)])
             payload.setdefault("agents", [{**a.to_dict(), "position": pos(a.current_node or a.current_region or a.agent_id, i), "local_memory_count": len(a.local_memory), "visits": len(a.path_history)} for i, a in enumerate(getattr(coordinator, "agents", {}).values())])
             payload.setdefault("pheromone", dict(getattr(coordinator, "pheromone", {})))
         if ledger is not None:

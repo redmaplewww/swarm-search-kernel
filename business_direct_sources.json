@@ -1,0 +1,13 @@
+[
+{"title":"OpenAI API Pricing","organization":"OpenAI","date":"2026-10-23","url":"https://developers.openai.com/api/docs/pricing?latest-pricing-expanded=true","type":"official pricing","supports":"token、缓存、工具调用按量计费"},
+{"title":"Pricing - Claude API Docs","organization":"Anthropic","date":"2026","url":"https://platform.claude.com/docs/en/about-claude/pricing","type":"official pricing","supports":"token、缓存、批处理和云平台计费"},
+{"title":"Amazon Bedrock Pricing","organization":"AWS","date":"2026","url":"https://aws.amazon.com/bedrock/pricing/","type":"official pricing","supports":"模型按需/批处理、Agent组件和附加云资源费用"},
+{"title":"Microsoft 2025 Annual Report","organization":"Microsoft","date":"2025","url":"https://www.microsoft.com/investor/reports/ar25/","type":"annual report","supports":"Microsoft 365 Copilot/Agents平台与AI基础设施成本"},
+{"title":"Salesforce FY25 Results","organization":"Salesforce","date":"2025-02-26","url":"https://investor.salesforce.com/news/news-details/2025/Salesforce-Announces-Fourth-Quarter-and-Full-Year-Fiscal-2025-Results/","type":"earnings release","supports":"Data Cloud & AI ARR 9亿美元、Agentforce对话量与解决率"},
+{"title":"Flexible Agentforce Pricing","organization":"Salesforce","date":"2025-05-15","url":"https://www.salesforce.com/news/press-releases/2025/05/15/agentforce-flexible-pricing-news/","type":"official announcement","supports":"数字劳动力灵活计费"},
+{"title":"Gartner GenAI Spending 2025","organization":"Gartner","date":"2025-03-31","url":"https://www.gartner.com/en/newsroom/press-releases/2025-03-31-gartner-forecasts-worldwide-genai-spending-to-reach-644-billion-in-2025","type":"market forecast","supports":"2025全球GenAI支出6440亿美元"},
+{"title":"Gartner GenAI Models Forecast","organization":"Gartner","date":"2025-07-10","url":"https://www.gartner.com/en/newsroom/press-releases/2025-07-10-gartner-forecasts-worldwide-end-user-spending-on-generative-ai-models-to-total-us-dollars-14-billion-in-2025","type":"market forecast","supports":"2025模型支出142亿美元、2029年750亿美元"},
+{"title":"The State of AI 2025","organization":"McKinsey","date":"2025","url":"https://www.mckinsey.com/capabilities/quantumblack/our-insights/the-state-of-ai-2025","type":"survey","supports":"Agent扩展/试验比例及IT、知识管理领先"},
+{"title":"Vertex AI Agent Builder","organization":"Google Cloud","date":"2026","url":"https://docs.cloud.google.com/agent-builder","type":"official documentation","supports":"生产级Agent构建、扩展和治理平台"},
+{"title":"Gemini Enterprise Agent Platform Pricing","organization":"Google Cloud","date":"2026","url":"https://cloud.google.com/products/gemini-enterprise-agent-platform/pricing?hl=en","type":"official pricing","supports":"节点、管理费及云资源组合计费"}
+]

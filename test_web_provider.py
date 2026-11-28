@@ -1,13 +1,17 @@
+from io import BytesIO
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
+import search_domain.web_provider as web_provider_module
 from search_domain import Option, SearchCursor
 from search_domain.web_provider import (
     WebEvidenceExecutor,
     WebSearchProvider,
     _BingResultParser,
+    _ResultParser,
     _matches_site_constraint,
 )
 
@@ -29,6 +33,84 @@ class WebProviderTests(unittest.TestCase):
             "url": "https://example.test/a",
             "snippet": "Useful snippet text.",
         }])
+
+    def test_duckduckgo_parser_extracts_result_and_unwraps_redirect(self):
+        parser = _ResultParser()
+        parser.feed(
+            '<a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.test%2Fa">'
+            '<b>Metal fracture paper</b></a>'
+            '<div class="result__snippet">A molecular dynamics study.</div>'
+        )
+        self.assertEqual(parser.results, [{
+            "title": "Metal fracture paper",
+            "url": "https://example.test/a",
+            "snippet": "A molecular dynamics study.",
+        }])
+
+    def test_duckduckgo_is_default_and_uses_ten_result_page_offsets(self):
+        class FakeResponse(BytesIO):
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
+        html = (
+            '<a class="result__a" href="https://example.test/a">Metal fracture</a>'
+            '<div class="result__snippet">Molecular dynamics study.</div>'
+        ).encode()
+        provider = WebSearchProvider(
+            self._plan({"query_variants": ("molecular dynamics metal fracture",),
+                        "web_request_interval_seconds": 0})
+        )
+        with patch("search_domain.web_provider.urlopen", side_effect=lambda request, timeout: FakeResponse(html)) as open_url:
+            _, rows = provider._fetch("molecular dynamics metal fracture", 1)
+        self.assertEqual(provider.search_engine, "duckduckgo")
+        self.assertEqual(len(rows), 1)
+        self.assertIn("html.duckduckgo.com/html/", open_url.call_args.args[0].full_url)
+        self.assertIn("&s=10", open_url.call_args.args[0].full_url)
+
+    def test_duckduckgo_challenge_is_logged_and_raised(self):
+        class FakeResponse(BytesIO):
+            status = 202
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                self.close()
+
+        with tempfile.TemporaryDirectory() as temp:
+            provider = WebSearchProvider(
+                self._plan({"web_request_interval_seconds": 0}), output_dir=Path(temp)
+            )
+            try:
+                with patch(
+                    "search_domain.web_provider.urlopen",
+                    return_value=FakeResponse(b"<html>anomaly.js bots use DuckDuckGo too</html>"),
+                ) as open_url:
+                    with self.assertRaisesRegex(RuntimeError, "anti-bot challenge"):
+                        provider._fetch("metal fracture", 0)
+                    with self.assertRaisesRegex(RuntimeError, "paused"):
+                        provider._fetch("metal fracture", 1)
+                    self.assertEqual(open_url.call_count, 1)
+                self.assertIn("anti-bot challenge", provider.request_log[0]["error"])
+                self.assertTrue((Path(temp) / "raw" / "0001.html").exists())
+            finally:
+                web_provider_module._WEB_CHALLENGE_UNTIL = 0
+
+    def test_unrecognized_response_is_not_treated_as_exhausted_search(self):
+        provider = WebSearchProvider(self._plan({"web_request_interval_seconds": 0}))
+        with patch("search_domain.web_provider.urlopen",
+                   return_value=BytesIO(b"<html>Please enable JavaScript</html>")):
+            with self.assertRaisesRegex(RuntimeError, "no recognizable search results"):
+                provider._fetch("metal fracture", 0)
+        with patch("search_domain.web_provider.urlopen",
+                   return_value=BytesIO(b'<html><div class="no-results">No results found</div></html>')):
+            _, rows = provider._fetch("metal fracture", 0)
+        self.assertEqual(rows, [])
 
     def test_seed_urls_are_emitted_as_normal_options_and_persisted(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -151,6 +233,49 @@ class WebProviderTests(unittest.TestCase):
         self.assertEqual(batch.cursor.metadata["queries"], ["molecular dynamics fracture metal"])
         self.assertEqual(provider.query_expansion_log, [])
 
+    def test_expansion_replaces_previous_facet_and_survives_cursor_restore(self):
+        metadata = {
+            "query_variants": ('"molecular dynamics" metal fracture',),
+            "query_core": '"molecular dynamics" metal fracture',
+            "expansion_term_allowlist": ("copper", "nickel"),
+            "expansion_terms_per_page": 1,
+            "max_pages_per_query": 1,
+            "max_query_variants": 8,
+        }
+        provider = WebSearchProvider(self._plan(metadata))
+        rows = [
+            {"title": "Molecular dynamics metal fracture copper",
+             "snippet": "", "url": "https://example.test/copper"}
+        ]
+        provider._fetch = lambda query, page: ("", rows)
+        first = provider(SimpleNamespace(region_id="root"),
+                         SearchCursor("web-search", "initial", 0), None, None)
+        self.assertIn('"molecular dynamics" metal fracture copper', first.cursor.metadata["queries"])
+        restored = WebSearchProvider(self._plan(metadata))
+        restored._fetch = lambda query, page: ("", [{
+            "title": "Molecular dynamics metal fracture nickel",
+            "snippet": "", "url": "https://example.test/nickel",
+        }])
+        second = restored(SimpleNamespace(region_id="root"), first.cursor, None, None)
+        self.assertIn('"molecular dynamics" metal fracture nickel', second.cursor.metadata["queries"])
+        self.assertNotIn('"molecular dynamics" metal fracture copper nickel',
+                         second.cursor.metadata["queries"])
+
+    def test_rejected_results_are_auditable_and_cannot_generate_branches(self):
+        with tempfile.TemporaryDirectory() as temp:
+            provider = WebSearchProvider(self._plan({
+                "query_variants": ("molecular dynamics metal fracture",),
+                "expansion_term_allowlist": ("biology",),
+            }), output_dir=Path(temp))
+            provider._fetch = lambda query, page: ("", [{
+                "title": "Molecular biology", "url": "https://example.test/noise", "snippet": "",
+            }])
+            provider(SimpleNamespace(region_id="root"),
+                     SearchCursor("web-search", "initial", 0), None, None)
+            self.assertEqual(provider.query_expansion_log, [])
+            self.assertEqual(provider.result_log[0]["decision"], "low_term_overlap")
+            self.assertTrue((Path(temp) / "result_decisions.json").exists())
+
     def test_query_budget_is_reported_as_truncation(self):
         plan = self._plan({
             "query_variants": ("agent mechanics",),
@@ -228,6 +353,46 @@ class WebProviderTests(unittest.TestCase):
             cursor = batch.cursor
         self.assertEqual(seen[:2], ["first branch", "first branch"])
         self.assertEqual(seen[2], "second branch")
+
+    def test_unbounded_pagination_advances_each_query_without_repeating_pages(self):
+        plan = self._plan({
+            "query_variants": ("first branch", "second branch"),
+            "retain_low_relevance": True,
+            "max_query_variants": 3,
+            "max_pages_per_query": 0,
+            "page_quantum": 1,
+            "web_request_interval_seconds": 0,
+        })
+        provider = WebSearchProvider(plan)
+        calls = []
+
+        def fetch(query, page):
+            calls.append((query, page))
+            if page >= 2:
+                return "", []
+            slug = query.replace(" ", "-")
+            return "", [{
+                "title": query,
+                "url": f"https://example.test/{slug}/{page}",
+                "snippet": query,
+            }]
+
+        provider._fetch = fetch
+        cursor = SearchCursor("web-search", "initial", 0)
+        while True:
+            batch = provider(SimpleNamespace(region_id="root"), cursor, None, None)
+            cursor = batch.cursor
+            if batch.exhausted or batch.truncated:
+                break
+        self.assertEqual(calls, [
+            ("first branch", 0),
+            ("second branch", 0),
+            ("first branch", 1),
+            ("second branch", 1),
+            ("first branch", 2),
+            ("second branch", 2),
+        ])
+        self.assertTrue(batch.exhausted)
 
     def test_site_query_constraint_rejects_unrelated_host(self):
         self.assertTrue(_matches_site_constraint("site:example.com agent", "https://docs.example.com/a"))

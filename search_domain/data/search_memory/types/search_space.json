@@ -1,0 +1,52 @@
+{
+  "type_id": "search_space",
+  "label": "搜索空间快照",
+  "description": "搜索空间快照，运行来源和知识审批分别记录",
+  "spec": {
+    "tier": "entry",
+    "fields": {
+      "record_id": {
+        "kind": "text",
+        "required": true
+      },
+      "scope_id": {
+        "kind": "text",
+        "required": true
+      },
+      "region_id": {
+        "kind": "text",
+        "required": true
+      },
+      "label": {
+        "kind": "text",
+        "required": true
+      },
+      "version": {
+        "kind": "integer",
+        "required": true,
+        "min": 1
+      },
+      "snapshot": {
+        "kind": "text",
+        "required": true
+      }
+    },
+    "required_facets": [
+      "topic"
+    ],
+    "render": [
+      "record_id",
+      "scope_id",
+      "region_id",
+      "label",
+      "version",
+      "snapshot"
+    ],
+    "review_checklist": [
+      "运行与回执可追溯",
+      "适用范围明确",
+      "统计与语义判断分别标记"
+    ],
+    "require_sources": true
+  }
+}

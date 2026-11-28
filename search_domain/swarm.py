@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import math
 import random
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
 
-from .interfaces import EventSink
+from .interfaces import EventSink, HostSearchPending
 from .budget import BudgetMeter, BudgetPolicy
 from .ledger import SearchLedger
 from .grammar import (
@@ -373,7 +374,13 @@ class SwarmCoordinator:
         ]
         self.domain_history: List[Dict[str, Any]] = []
         self.providers: Dict[str, ExpansionProvider] = {}
+        self.event_sink: Optional[EventSink] = None
+        self.provider_weights: Dict[str, float] = {}
+        self.pending_host_search: Optional[Dict[str, Any]] = None
         self.evaluators: Dict[str, Callable[..., Any]] = {}
+        self.evaluator_routes: Dict[str, Dict[str, Any]] = {}
+        self.evaluator_calls: Dict[str, int] = {}
+        self.selection_count = 0
         self.capabilities = capabilities or CapabilityRegistry()
         self.grammar_registry = GrammarRegistry(grammar) if grammar is not None else None
         self.region_providers: Dict[str, List[str]] = {}
@@ -423,14 +430,21 @@ class SwarmCoordinator:
     def consume_review(self, count: int = 1) -> bool:
         return self.budget.consume_review(count)
 
-    def register_provider(self, provider_id: str, provider: ExpansionProvider) -> None:
+    def register_provider(self, provider_id: str, provider: ExpansionProvider, *, weight: Optional[float] = None) -> None:
         """Register a reusable open-world expansion provider."""
         provider_id = str(provider_id).strip()
         if not provider_id:
             raise ValueError("provider_id is required")
         if not callable(provider):
             raise TypeError("provider must be callable")
+        if weight is not None or provider_id not in self.provider_weights:
+            self.set_provider_weight(provider_id, weight if weight is not None else getattr(provider, "provider_weight", 1.0))
         self.providers[provider_id] = provider
+
+    def set_provider_weight(self, provider_id: str, weight: float) -> None:
+        if isinstance(weight, bool) or not math.isfinite(float(weight)) or float(weight) < 0:
+            raise ValueError("provider weight must be finite and non-negative")
+        self.provider_weights[provider_id] = float(weight)
 
     def register_provider_factory(self, capability_id: str, factory: Callable[..., Any]) -> None:
         """Register a trusted factory that can be activated by a committed proposal."""
@@ -467,9 +481,22 @@ class SwarmCoordinator:
             provider_id
             for provider_id in self.region_providers.get(region_id, [])
             if provider_id in self.providers
+            and self.provider_weights.get(provider_id, 1.0) > 0
+            and not getattr(self.providers[provider_id], "routing_blocked", False)
             and not self.provider_stats.setdefault(self._provider_key(region_id, provider_id), ExpansionStats()).exhausted
             and not self.provider_stats[self._provider_key(region_id, provider_id)].paused
         ]
+
+    def _provider_base_weights(self, provider_ids: List[str]) -> Dict[str, float]:
+        weights = {pid: self.provider_weights.get(pid, 1.0) for pid in provider_ids}
+        host_ids = [pid for pid in provider_ids
+                    if getattr(self.providers[pid], "host_native_search", False)]
+        supplementary = [pid for pid in provider_ids if pid not in host_ids]
+        if host_ids and supplementary:
+            total = sum(weights[pid] for pid in supplementary)
+            for pid in supplementary:
+                weights[pid] /= total
+        return weights
 
     def _provider_allocation_weights(
         self,
@@ -478,6 +505,7 @@ class SwarmCoordinator:
     ) -> Dict[str, float]:
         if not provider_ids:
             return {}
+        base_weights = self._provider_base_weights(provider_ids)
         rates = {}
         for provider_id in provider_ids:
             stats = self.provider_stats.get(
@@ -488,7 +516,7 @@ class SwarmCoordinator:
             rates[provider_id] = (gain + 1.0) / (stats.attempts + 5.0)
         mean_rate = sum(rates.values()) / len(rates)
         return {
-            provider_id: max(
+            provider_id: base_weights[provider_id] * max(
                 0.9,
                 min(1.1, 1.0 + 0.1 * (rate / max(mean_rate, 1e-12) - 1.0)),
             )
@@ -501,8 +529,23 @@ class SwarmCoordinator:
             return None
         served_this_round = self._provider_round_attempts.setdefault(region_id, set())
         unserved = [provider_id for provider_id in candidates if provider_id not in served_this_round]
-        pool = unserved or candidates
         weights = self._provider_allocation_weights(region_id, candidates)
+        priorities = set(self._provider_base_weights(candidates).values())
+        if len(priorities) > 1:
+            overdue = [pid for pid in unserved if self.provider_stats[
+                self._provider_key(region_id, pid)
+            ].starvation_rounds >= self.budget.policy.max_starvation_rounds]
+            if overdue:
+                return max(overdue, key=lambda pid: self.provider_stats[
+                    self._provider_key(region_id, pid)
+                ].starvation_rounds)
+            # Weighted fair service: host search gets the first and most calls;
+            # supplementary routes still receive finite exploration opportunities.
+            return min(candidates, key=lambda pid: (
+                (self.provider_stats[self._provider_key(region_id, pid)].attempts + 1)
+                / weights[pid], -self.provider_weights.get(pid, 1.0), candidates.index(pid),
+            ))
+        pool = unserved or candidates
         return min(pool, key=lambda provider_id: (
             self.provider_stats[self._provider_key(region_id, provider_id)].attempts
             / weights[provider_id],
@@ -522,6 +565,17 @@ class SwarmCoordinator:
         key = self._provider_key(region.region_id, provider_id)
         cursor = self.provider_cursors.setdefault(key, SearchCursor(provider_id=provider_id))
         stats = self.provider_stats.setdefault(key, ExpansionStats())
+        self._emit("provider_selected", agent_id=agent_id, region_id=region.region_id,
+                   provider_id=provider_id, configured_weight=self.provider_weights.get(provider_id, 1.0),
+                   allocation_weights=self._provider_allocation_weights(region.region_id, self._provider_candidates(region.region_id)))
+        prepare = getattr(self.providers[provider_id], "prepare", None)
+        if self.budget.requests_remaining > 0 and callable(prepare):
+            try:
+                prepare(region, cursor)
+            except HostSearchPending as pending:
+                self.pending_host_search = dict(pending.request)
+                self._emit("host_search_requested", **pending.request)
+                raise
         if not self.budget.consume_request(1):
             stats.paused = True
             stats.pause_reason = "request_budget_exhausted"
@@ -699,12 +753,14 @@ class SwarmCoordinator:
                 routes[key] = {
                     "attempts": count,
                     "fairness_deficit": maximum - count,
-                    "active": provider_id in self.providers and not stats.exhausted and not stats.paused,
+                    "active": provider_id in active_ids,
                     "starvation_rounds": stats.starvation_rounds,
                     "yield_per_attempt": round(
                         (stats.novel + stats.new_discoveries) / max(1, stats.attempts), 4
                     ),
-                    "allocation_weight": round(weights.get(provider_id, 1.0), 4),
+                    "allocation_weight": round(weights.get(provider_id, 0.0), 4),
+                    "configured_weight": self.provider_weights.get(provider_id, 1.0),
+                    "routing_blocked": bool(getattr(self.providers.get(provider_id), "routing_blocked", False)),
                 }
         region_attempts = {
             region_id: sum(
@@ -781,6 +837,8 @@ class SwarmCoordinator:
             **payload,
         }
         self.events.append(event)
+        if self.event_sink is not None:
+            self.event_sink(event)
         return event
 
     def _region(self, region_id: Optional[str]) -> DomainRegion:
@@ -878,6 +936,14 @@ class SwarmCoordinator:
     def choose_move(self, agent_id: str, options: Sequence[Option]) -> Optional[Option]:
         if not options:
             return None
+        self.selection_count += 1
+        if self.selection_count % 4 == 0:
+            eligible = {option.option_id for option in options}
+            oldest = next((option for option in self.ledger.options.values()
+                           if option.option_id in eligible), options[0])
+            self._emit("candidate_selected", agent_id=agent_id, option_id=oldest.option_id,
+                       reason="oldest eligible candidate receives reserved fairness service")
+            return oldest
         agent = self.agents[agent_id]
         scored = [(self._score(agent, option), option) for option in options]
         scored.sort(key=lambda pair: (-pair[0], pair[1].option_id))
@@ -888,6 +954,37 @@ class SwarmCoordinator:
             pool = [option for score, option in scored if score >= top_score * 0.85]
             return self.rng.choice(pool)
         return scored[0][1]
+
+    def evaluate(self, option: Option, goal: GoalSpec, fallback: Callable[..., Any]) -> Observation:
+        evaluator_id = option.evaluator_id
+        if evaluator_id is None:
+            committed_versions = {entry["evaluator_id"]: entry["version"]
+                                  for entry in self.domain_history if "evaluator_id" in entry}
+            routes = sorted(reversed(list(self.evaluator_routes.items())),
+                            key=lambda item: committed_versions.get(item[0], 0), reverse=True)
+            for key, route in routes:
+                regions = route.get("regions", [])
+                kinds = route.get("kinds", [])
+                if (not regions or option.component_id in regions) and (not kinds or option.kind in kinds):
+                    evaluator_id = key
+                    break
+        if evaluator_id is None:
+            return fallback(option, goal)
+        if evaluator_id not in self.evaluators:
+            raise ValueError(f"evaluator is unavailable: {evaluator_id}")
+        proposal = next((item for item in self.proposals.values()
+                         if item.kind == "new_evaluator" and item.payload.get("evaluator_id") == evaluator_id), None)
+        descriptor = self.capabilities.descriptors.get(proposal.payload.get("evaluator_factory")) if proposal else None
+        used = self.evaluator_calls.get(evaluator_id, 0)
+        if descriptor and used >= descriptor.max_calls:
+            raise RuntimeError(f"evaluator call limit reached: {evaluator_id}")
+        self.evaluator_calls[evaluator_id] = used + 1
+        self._emit("evaluator_selected", option_id=option.option_id, evaluator_id=evaluator_id)
+        started = time.monotonic()
+        result = self.evaluators[evaluator_id](option, goal)
+        if descriptor and time.monotonic() - started > descriptor.max_seconds:
+            raise TimeoutError(f"evaluator exceeded declared duration: {evaluator_id}")
+        return result
 
     def move(self, agent_id: str, option: Option, reward: float = 0.0) -> None:
         agent = self.agents[agent_id]
@@ -1116,7 +1213,47 @@ class SwarmCoordinator:
                     if kind == "new_operator" and payload.get("operator") else (),
                     validity_rules=tuple(payload.get("validity_rules", [])),
                 )
+            replacements = {}
+            evaluator_replacements = {}
+            for committed in self.proposals.values():
+                if committed.status == "committed" and committed.kind == "new_candidate_provider":
+                    capability_id = committed.payload["provider_factory"]
+                    provider_id = committed.payload["provider_id"]
+                    try:
+                        replacements[provider_id] = self.capabilities.build_provider(capability_id, grammar, committed.payload)
+                    except Exception as exc:
+                        self._emit("capability_activation_failed", proposal_id=proposal.proposal_id, error=str(exc))
+                        return False
+                if committed.status == "committed" and committed.kind == "new_evaluator":
+                    try:
+                        evaluator_replacements[committed.payload["evaluator_id"]] = self.capabilities.build_evaluator(
+                            committed.payload["evaluator_factory"], grammar, committed.payload)
+                    except Exception as exc:
+                        self._emit("capability_activation_failed", proposal_id=proposal.proposal_id, error=str(exc))
+                        return False
             self.grammar_registry.apply(grammar)
+            self.providers.update(replacements)
+            self.evaluators.update(evaluator_replacements)
+            for region_id, provider_ids in self.region_providers.items():
+                for provider_id in replacements.keys() & set(provider_ids):
+                    key = self._provider_key(region_id, provider_id)
+                    old = self.provider_cursors.get(key)
+                    metadata = {"grammar_version": grammar.version}
+                    if old:
+                        metadata["prior_cursor"] = old.to_dict()
+                        metadata["seen_urls"] = old.metadata.get("seen_urls", [])
+                        pending = old.metadata.get("queries", [])[old.metadata.get("query_index", 0):]
+                        initial = list(getattr(self.providers[provider_id], "initial_queries", ()))
+                        if pending or initial:
+                            metadata["queries"] = list(dict.fromkeys([*pending, *initial]))
+                            metadata["query_index"] = 0
+                    self.provider_cursors[key] = SearchCursor(provider_id, token=old.token if old else None, metadata=metadata)
+                    stats = self.provider_stats.setdefault(key, ExpansionStats())
+                    stats.exhausted = False
+                    stats.paused = False
+                    stats.truncated = False
+                    stats.pause_reason = None
+                    stats.consecutive_zero = 0
             self.domain_version += 1
             self.domain_history.append({
                 "version": self.domain_version,
@@ -1179,6 +1316,8 @@ class SwarmCoordinator:
                 )
                 return False
             self.evaluators[evaluator_id] = evaluator
+            self.evaluator_routes[evaluator_id] = {
+                "regions": list(payload.get("regions", [])), "kinds": list(payload.get("kinds", []))}
             self.domain_version += 1
             self.domain_history.append({
                 "version": self.domain_version,
@@ -1354,10 +1493,15 @@ class SwarmCoordinator:
             "provider_cursors": {key: value.to_dict() for key, value in self.provider_cursors.items()},
             "provider_stats": {key: value.to_dict() for key, value in self.provider_stats.items()},
             "provider_rotation": dict(self.provider_rotation),
+            "provider_weights": dict(self.provider_weights),
+            "pending_host_search": self.pending_host_search,
             "expansion_history": list(self.expansion_history),
             "grammar": self.grammar_registry.to_dict() if self.grammar_registry else None,
             "capabilities": self.capabilities.ids(),
             "evaluator_ids": sorted(self.evaluators),
+            "evaluator_routes": dict(self.evaluator_routes),
+            "evaluator_calls": dict(self.evaluator_calls),
+            "selection_count": self.selection_count,
             "policy": dict(self._policy),
             "budget": self.budget.to_dict(),
             "rng_state": self.rng.getstate(),
@@ -1422,7 +1566,13 @@ class SwarmCoordinator:
         coordinator.provider_rotation = {
             str(key): int(value) for key, value in raw.get("provider_rotation", {}).items()
         }
+        for provider_id, weight in raw.get("provider_weights", {}).items():
+            coordinator.set_provider_weight(provider_id, weight)
+        coordinator.pending_host_search = raw.get("pending_host_search")
         coordinator.expansion_history = list(raw.get("expansion_history", []))
+        coordinator.evaluator_routes = dict(raw.get("evaluator_routes", {}))
+        coordinator.evaluator_calls = dict(raw.get("evaluator_calls", {}))
+        coordinator.selection_count = int(raw.get("selection_count", 0))
         if raw.get("budget"):
             coordinator.budget = BudgetMeter.from_dict(raw["budget"])
         if coordinator.grammar_registry and raw_grammar.get("history"):
@@ -1478,6 +1628,8 @@ class SwarmSearchEngine:
         self.proposal_reviewer = proposal_reviewer
         self.verifier = verifier or EvidenceVerifier()
         self.event_sink = event_sink
+        self.current_round = 0
+        self.coordinator.event_sink = self._forward_event
         for provider_id, provider in (providers or {}).items():
             self.coordinator.register_provider(provider_id, provider)
         for region_id, provider_ids in (provider_map or {}).items():
@@ -1493,6 +1645,10 @@ class SwarmSearchEngine:
         self.expansions = 0
         self.max_reviews = max_reviews
         self.reviews = 0
+
+    def _forward_event(self, event: Mapping[str, Any]) -> None:
+        if self.event_sink is not None:
+            self.event_sink({**event, "round": self.current_round, "step": self.steps})
 
     def _widen_component(self, component: DomainComponent) -> None:
         generator = self.generators.get(component.component_id)
@@ -1539,6 +1695,8 @@ class SwarmSearchEngine:
                 self.coordinator._provider_key(region.region_id, provider_id)
             )
             for option in batch.options:
+                if self.coordinator.grammar_registry:
+                    option.grammar_version = self.coordinator.grammar_registry.current.version
                 self.ledger.record_source_hit(
                     option,
                     provider_id=provider_id,
@@ -1569,6 +1727,10 @@ class SwarmSearchEngine:
                     )
             for discovery in batch.discoveries:
                 self.coordinator.submit_discovery(agent.agent_id, discovery)
+            self.coordinator._emit("candidates_ingested", provider_id=provider_id,
+                                   region_id=region.region_id, agent_id=agent.agent_id,
+                                   novel=novel, duplicates=duplicates + batch.duplicates,
+                                   option_ids=[item.option_id for item in batch.options])
             self.coordinator.record_expansion_gain(
                 region.region_id, provider_id, novel=novel, duplicates=duplicates + batch.duplicates,
                 new_discoveries=len(set(self.coordinator.proposals) - proposals_before),
@@ -1683,9 +1845,12 @@ class SwarmSearchEngine:
         self.steps = 0
         self.expansions = 0
         self.reviews = 0
+        self.coordinator.pending_host_search = None
         stop_reason = "budget_exhausted"
         rounds = 0
+        self.coordinator._emit("run_started", mode="expansion_only" if self.expansion_only else "search_and_execute")
         for rounds in range(1, self.max_rounds + 1):
+            self.current_round = rounds
             self.coordinator.sync_regions()
             self.coordinator.begin_provider_round()
             attempts_before = {
@@ -1697,7 +1862,11 @@ class SwarmSearchEngine:
             for agent in list(self.coordinator.agents.values()):
                 if self.steps >= self.max_steps:
                     break
-                self._spawn_boundary_options(agent)
+                try:
+                    self._spawn_boundary_options(agent)
+                except HostSearchPending:
+                    stop_reason = "host_search_pending"
+                    break
                 if self.expansion_only:
                     agent.status = "idle"
                     continue
@@ -1712,7 +1881,7 @@ class SwarmSearchEngine:
                 self.ledger.status[option.option_id] = OptionStatus.SCHEDULED.value
                 self.coordinator.move(agent.agent_id, option)
                 try:
-                    observation = self.executor(option, self.ledger.goal)
+                    observation = self.coordinator.evaluate(option, self.ledger.goal, self.executor)
                     if not isinstance(observation, Observation):
                         raise TypeError("executor must return Observation")
                 except Exception as exc:
@@ -1727,9 +1896,11 @@ class SwarmSearchEngine:
                     executor_id=getattr(self.executor, "executor_id", type(self.executor).__name__),
                 )
                 if self.event_sink is not None:
-                    self.event_sink(self.ledger.events[-1])
+                    self._forward_event({"kind": "evidence_recorded", **self.ledger.events[-1]})
                 self.coordinator.observe(agent.agent_id, observation)
                 self.steps += 1
+            if stop_reason == "host_search_pending":
+                break
             self.coordinator.update_starvation_rounds(attempts_before)
             self._review_pending()
             self.coordinator.commit_ready()
@@ -1752,8 +1923,13 @@ class SwarmSearchEngine:
                 routes_open = any(self.coordinator._provider_candidates(rid)
                                   for rid in self.coordinator.region_providers)
                 if not routes_open and not proposals_open:
+                    disabled_routes = any(
+                        self.coordinator.provider_weights.get(pid, 1.0) <= 0
+                        or getattr(self.coordinator.providers.get(pid), "routing_blocked", False)
+                        for ids in self.coordinator.region_providers.values() for pid in ids
+                    )
                     stop_reason = ("request_budget_exhausted" if self.coordinator.budget.requests_remaining <= 0 else
-                                   "expansion_routes_paused" if any(
+                                   "expansion_routes_paused" if disabled_routes or any(
                         (s.paused or s.truncated) and not s.exhausted for s in self.coordinator.provider_stats.values()
                     ) else "expansion_routes_exhausted")
                     break
@@ -1797,7 +1973,7 @@ class SwarmSearchEngine:
             if proposal.status == "committed"
             and proposal.kind in {"new_obligation", "obligation_refinement"}
         })
-        return SwarmReport(
+        report = SwarmReport(
             goal_id=self.ledger.goal.goal_id,
             stop_reason=stop_reason,
             rounds=rounds,
@@ -1818,3 +1994,6 @@ class SwarmSearchEngine:
             relative_completeness=self.coordinator.relative_completeness_report(),
             budget=self.coordinator.budget.to_dict(),
         )
+        self.coordinator._emit("run_stopped", stop_reason=stop_reason, budget=report.budget,
+                               evidence_stats=report.evidence_stats)
+        return report

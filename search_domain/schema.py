@@ -144,7 +144,7 @@ SWARM_REPORT_SCHEMA: dict[str, Any] = {
                      "plateau_under_current_grammar", "budget_exhausted", "execution_budget_exhausted",
                      "review_budget_exhausted", "request_budget_exhausted", "expansion_routes_paused",
                      "expansion_routes_exhausted", "expansion_budget_exhausted", "pending_proposals",
-                     "unconnected_regions", "external_termination"]
+                     "unconnected_regions", "external_termination", "host_search_pending"]
         },
         "rounds": {"type": "integer", "minimum": 0},
         "steps": {"type": "integer", "minimum": 0},

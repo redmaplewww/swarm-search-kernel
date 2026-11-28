@@ -1,0 +1,56 @@
+{
+  "type_id": "search_attempt",
+  "label": "搜索尝试记录",
+  "description": "搜索尝试记录，运行来源和知识审批分别记录",
+  "spec": {
+    "tier": "entry",
+    "fields": {
+      "record_id": {
+        "kind": "text",
+        "required": true
+      },
+      "scope_id": {
+        "kind": "text",
+        "required": true
+      },
+      "kind": {
+        "kind": "text",
+        "required": true
+      },
+      "query": {
+        "kind": "text",
+        "required": true
+      },
+      "status": {
+        "kind": "text",
+        "required": true
+      },
+      "cache_reuse": {
+        "kind": "bool",
+        "required": true
+      },
+      "snapshot": {
+        "kind": "text",
+        "required": true
+      }
+    },
+    "required_facets": [
+      "topic"
+    ],
+    "render": [
+      "record_id",
+      "scope_id",
+      "kind",
+      "query",
+      "status",
+      "cache_reuse",
+      "snapshot"
+    ],
+    "review_checklist": [
+      "运行与回执可追溯",
+      "适用范围明确",
+      "统计与语义判断分别标记"
+    ],
+    "require_sources": true
+  }
+}

@@ -1,0 +1,9 @@
+[
+  {
+    "facet": "topic",
+    "slug": "search_memory",
+    "label": "搜索空间与搜索记忆",
+    "description": "搜索空间、执行记录、策略对比和有依据的经验候选",
+    "status": "active"
+  }
+]

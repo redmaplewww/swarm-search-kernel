@@ -16,6 +16,12 @@
 
 ## 安装
 
+当前研究目标为金属与合金的原子、纳米和微观断裂，扩展保持材料与尺度边界。参数与回放入口见 [遍历手册](docs/search-quality/TRAVERSAL.md)。控制台加载 `md_fracture_micro_2026-11-09`，查看密度 6 的范围内采样、97 个候选来源、个体访问顺序、信息素和待访点。既有 research 运行见 [工作流手册](docs/search-quality/ACTIVE-WORKFLOW.md)。
+
+真实搜索、测试和可视化的当前入口见 [标准测试与算法展示流程](docs/search-quality/TESTING-AND-DEMONSTRATION.md)。运行 `python visualizer_server.py` 后打开 [本地观察台](http://127.0.0.1:8765/visualizer/)，加载保存的真实宿主搜索；一键全量验证为 `python scripts/validate_search_workflow.py`。
+
+接手源码和恢复既有运行见 [交接手册](docs/HANDOFF.md)。历次真实搜索和发布验证见 [测试结果](docs/validation/2026-11-29.md)。
+
 需要 Python 3.10 或更高版本。运行时不依赖第三方库。
 
 ```powershell
@@ -126,6 +132,24 @@ smoke test；它不代表真实外部搜索。
 系统不会自动生成或执行未注册的 AI Provider。
 
 完整输入输出结构、多 Agent 发现协议和 Provider 接口见 [接口规范](INTERFACE_SPEC.md)。领域集成应提供自定义 verifier，以处理来源独立性、否定事实、单位和具体领域语义。
+
+## 搜索记忆数据库
+
+新建真实 active campaign 默认接入同级 `_search_memory`，保存搜索空间、搜索与阅读记录、来源命中路径、图关系和 walker 路径。有效历史结果可跨运行复用，策略比较和经验候选进入后续规划。UKB 1.0.0 保存可追溯知识快照。配置、历史导入与查询入口见 [搜索记忆数据库](docs/search-quality/SEARCH-MEMORY.md)。
+
+## 宿主 AI 搜索优先
+
+真实搜索优先使用宿主内置工具。`registry.register_host_search()` 提供回调或文件交接入口，
+默认宿主权重为 8，所有补充来源合计为 1，并保留有限的探索机会；Bing HTML 默认禁用。
+MD 与三领域运行器已采用此注册方式。Python 等待宿主执行工具时保存检查点并返回
+`host_search_pending`，回填真实结果后恢复，不会假装已联网或偷偷改走 Bing。
+
+```powershell
+python -m search_domain.host_search artifacts/host_run --statement "research the topic" --query "topic mechanism review"
+python -m search_domain.host_search artifacts/host_run --resume
+```
+
+工具请求、结果回填格式及原运行器恢复方式见 [宿主搜索说明](docs/search-quality/HOST-SEARCH-PROVIDER.md)。
 
 ## 可视化控制台
 

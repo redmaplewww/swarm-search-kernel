@@ -1,0 +1,21 @@
+{
+  "requirement_id": "REQ-001",
+  "requirement_version": "v1",
+  "package_revision": 2,
+  "authorization": "2026-11-09 用户要求开始数据库适配接入，重点为搜索空间、搜索记录、经验对比与重复搜索抑制",
+  "baseline_commit": "fcde5468a91240cf5b21b0f239ff810faea719ae",
+  "baseline_worktree_manifest": "artifacts/search_memory_integration_2026-11-09/baseline/manifest.json",
+  "main_package": "ENGINEERING-PACKAGE.md",
+  "extension_design": "SEARCH-MEMORY-INTEGRATION.md",
+  "runtime_guide": "docs/search-quality/SEARCH-MEMORY.md",
+  "design": {
+    "execution_owner": "campaign workflow.sqlite3",
+    "shared_history_owner": "memory.sqlite3",
+    "knowledge_snapshot_owner": "UKB 1.0.0",
+    "consistency": "committed checkpoint replay and origin-keyed UKB outbox",
+    "reuse": "receipt-backed exact request identity with expiry and renewable leases",
+    "feedback": "contextual observational comparisons, bounded scores and evidence-linked candidate lessons"
+  },
+  "verification_ref": "artifacts/search_memory_integration_2026-11-09/validation/verification.json",
+  "human_verification": "待用户检查产品行为"
+}

@@ -1,0 +1,22 @@
+{
+  "mode": "active",
+  "goal": "Investigate atomistic mechanisms of metal fracture and expand evidence-grounded directions across microstructure and potential validation.",
+  "agents": 4,
+  "request_budget": 6,
+  "read_budget": 8,
+  "plan_budget": 2,
+  "review_budget": 4,
+  "challenge_budget": 2,
+  "tool_budget": 28,
+  "epoch_actions": 4,
+  "max_pending": 2,
+  "max_results": 3,
+  "context_tokens": 2500,
+  "routes": [
+    {
+      "id": "host-mechanisms",
+      "facet": "mechanisms",
+      "queries": ["molecular dynamics copper onset void coalescence Seppala Belak Rudd"]
+    }
+  ]
+}

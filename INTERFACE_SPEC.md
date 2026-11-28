@@ -353,6 +353,12 @@ WENO 实例保存原始响应、请求日志、候选元数据、账本、协调
 
 ### 三层证据账本
 
+真实研究的持久回放接口由 `search_domain.campaign` 与 `telemetry` 提供：`start / pending / advance / export / check`。事件包 schema_version=2，`seq` 跨恢复单调递增，每个事件包含实际候选、程序个体、信息素、证据计数与累计预算快照。`round/step` 为执行段计数。`source_mode=real` 标识本地真实输入，合成演示在独立 `/api/demo`；导入包不自动获得本地真实来源身份。
+
+`reviews.json` 通过已保存的 URL open 返回及短摘录应用主题判定；搜索摘要不能满足义务。已应用判定摘要不可静默修改；最终来源表和报告仅导出已应用的判定。候选签名去重和来源 URL 去重分开，必要时记录 alias 关联。`check` 核对摘录关联、最终状态/计数/预算、事件连续性、请求批次数与直接 Bing 路由。
+
+宿主 token 实耗未知时保存 null。查询预算不包含网页阅读，context_tokens 为交接提示而非宿主硬限。完整字段、恢复步骤及演示含义见 [测试与展示流程](docs/search-quality/TESTING-AND-DEMONSTRATION.md)。
+
 候选去重与证据计数分离。`EvidenceLedger` 保存三类记录：
 
 - `CanonicalSource`：归一化 URL、文档标识或内容哈希后的唯一来源；
@@ -363,6 +369,17 @@ WENO 实例保存原始响应、请求日志、候选元数据、账本、协调
 `fairness` 和 `relative_completeness` 分别报告证据数量、路线欠账和预算内搜索前缀指标。
 
 ### 运行预算与公平调度
+
+宿主内置搜索优先：`ProviderRegistry.register_host_search(search=None)` 注册可选的真实工具
+回调；无回调时通过 checkpoint 下的 mailbox 与宿主交接。`SearchRequest.provider_weights`
+可配置路线权重，默认宿主为 8，宿主可用时所有补充路线的基础权重归一化为合计 1。
+不同权重按加权公平调度并保留饥饿保护；同权重保留原轮内公平逻辑。
+`fairness.routes` 附带 `configured_weight`、`allocation_weight`、`routing_blocked`。
+
+宿主尚未执行请求时，`HostSearchPending` 在 Provider prepare 阶段触发；引擎保存
+`pending_host_search` 并以 `host_search_pending` 停止。等待不计请求、错误、零收益或耗尽，
+恢复后保留原游标。协议和真实 smoke 见 [宿主搜索说明](docs/search-quality/HOST-SEARCH-PROVIDER.md)。
+Bing HTML 默认阻断，只有显式 `allow_bing_search=True` 才能启用；宿主桥接没有隐含 Bing 回退。
 
 `SearchRequest` 支持 `review_budget`、`request_budget`、`fairness_window` 和
 `max_starvation_rounds`。Provider 每次扩张调用默认消耗一个 request budget；

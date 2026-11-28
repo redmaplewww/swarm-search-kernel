@@ -1,0 +1,14 @@
+[
+{"id":"S1","title":"How People Learn II: Learners, Contexts, and Cultures","authors":"National Academies of Sciences, Engineering, and Medicine","year":2018,"type":"权威综合报告","doi":"10.17226/24783","url":"https://doi.org/10.17226/24783","supports":"先验知识、动机、情境和迁移","strength":"高"},
+{"id":"S2","title":"How People Learn: Brain, Mind, Experience, and School","authors":"National Research Council","year":2000,"type":"权威综合报告","doi":"10.17226/9853","url":"https://doi.org/10.17226/9853","supports":"先验知识与迁移","strength":"高"},
+{"id":"S3","title":"Improving Students’ Learning With Effective Learning Techniques","authors":"Dunlosky et al.","year":2013,"type":"综述","doi":"10.1177/1529100612453266","url":"https://doi.org/10.1177/1529100612453266","supports":"练习测试、分散学习、元认知","strength":"高"},
+{"id":"S4","title":"The Critical Role of Retrieval Practice in Long-Term Retention","authors":"Karpicke & Roediger","year":2008,"type":"原始研究","doi":"10.1037/0278-7393.34.4.704","url":"https://doi.org/10.1037/0278-7393.34.4.704","supports":"主动回忆","strength":"高"},
+{"id":"S5","title":"The Power of Feedback","authors":"Hattie & Timperley","year":2007,"type":"综述","doi":"10.3102/003465430298487","url":"https://doi.org/10.3102/003465430298487","supports":"反馈层次","strength":"高"},
+{"id":"S6","title":"The Role of Deliberate Practice in the Acquisition of Expert Performance","authors":"Ericsson, Krampe & Tesch-Römer","year":1993,"type":"原始研究/理论","doi":"10.1037/0033-295X.100.3.363","url":"https://doi.org/10.1037/0033-295X.100.3.363","supports":"刻意练习","strength":"中高"},
+{"id":"S7","title":"Spacing Effects in Learning","authors":"Cepeda et al.","year":2008,"type":"综述/元分析","doi":"10.1037/0033-2909.134.3.354","url":"https://doi.org/10.1037/0033-2909.134.3.354","supports":"间隔学习","strength":"高"},
+{"id":"S8","title":"Learning by Teaching","authors":"Fiorella & Mayer","year":2013,"type":"原始研究","doi":"10.1037/a0031922","url":"https://doi.org/10.1037/a0031922","supports":"讲解与组织","strength":"中高"},
+{"id":"S9","title":"Metacognition: Ideas and Insights from Cognitive Psychology","authors":"Dunlosky & Metcalfe","year":2009,"type":"教材/综述","doi":"10.1093/acprof:oso/9780195371784.001.0001","url":"https://doi.org/10.1093/acprof:oso/9780195371784.001.0001","supports":"学习判断与监控","strength":"中高"},
+{"id":"S10","title":"Sleep and Memory","authors":"Diekelmann & Born","year":2010,"type":"综述","doi":"10.1038/nrn2762","url":"https://doi.org/10.1038/nrn2762","supports":"睡眠与记忆巩固","strength":"高"},
+{"id":"S11","title":"Transfer of Learning: Research and Perspectives","authors":"Barnett & Ceci","year":2002,"type":"综述","doi":"10.1207/S15326985EP3703_1","url":"https://doi.org/10.1207/S15326985EP3703_1","supports":"迁移条件","strength":"高"},
+{"id":"S12","title":"Guidance for Generative AI in Education and Research","authors":"UNESCO","year":2023,"type":"权威教育组织指南","doi":null,"url":"https://unesdoc.unesco.org/ark:/48223/pf0000386693","supports":"生成式AI边界、核验与隐私","strength":"中高"}
+]

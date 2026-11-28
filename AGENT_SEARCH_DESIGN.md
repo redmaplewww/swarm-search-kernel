@@ -42,7 +42,7 @@ o = (component, parent, vector, action, gain, uncertainty, cost, risk, bridge_to
 
 ## 3. 遍历算法
 
-核心实现位于 [`search_domain`](F:/BaiduSyncdisk/Codex/虫群算法与记忆/search_domain)，[`agent_search.py`](F:/BaiduSyncdisk/Codex/虫群算法与记忆/agent_search.py) 只保留兼容导入和 CLI 入口。核心循环是：
+核心实现位于 [`search_domain`](search_domain)，[`agent_search.py`](agent_search.py) 只保留兼容导入和 CLI 入口。核心循环是：
 
 ```text
 目标结构化
@@ -106,7 +106,7 @@ score(o) ∝ gain(o) * (0.5 + uncertainty(o))
 
 ## 7. 验证范围
 
-[`test_agent_search.py`](F:/BaiduSyncdisk/Codex/虫群算法与记忆/test_agent_search.py) 覆盖：
+[`test_agent_search.py`](test_agent_search.py) 覆盖：
 
 - 目标向量和候选去重；
 - 无界组件的渐进扩张与预算停止；

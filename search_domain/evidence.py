@@ -111,6 +111,7 @@ class ObservationRecord:
     content_hash: Optional[str] = None
     error: Optional[str] = None
     notes: str = ""
+    superseded_by: Optional[str] = None
 
 
 class EvidenceLedger:
@@ -276,6 +277,8 @@ class EvidenceLedger:
         values = self.observations.values()
         groups: set[str] = set()
         for item in values:
+            if item.superseded_by is not None:
+                continue
             if source_id is not None and source_id not in item.source_ids:
                 continue
             if item.independent_group:
@@ -322,8 +325,8 @@ class EvidenceLedger:
             "unique_sources": len(self.sources),
             "source_hits": len(self.hits),
             "observations": len(self.observations),
-            "verified_observations": sum(item.status == "verified" for item in self.observations.values()),
-            "blocked_observations": sum(item.status == "blocked" for item in self.observations.values()),
+            "verified_observations": sum(item.status == "verified" and item.superseded_by is None for item in self.observations.values()),
+            "blocked_observations": sum(item.status == "blocked" and item.superseded_by is None for item in self.observations.values()),
         }
 
     def to_dict(self) -> Dict[str, Any]:

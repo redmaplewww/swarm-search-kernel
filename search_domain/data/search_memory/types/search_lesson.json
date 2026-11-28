@@ -1,0 +1,74 @@
+{
+  "type_id": "search_lesson",
+  "label": "搜索经验候选",
+  "description": "搜索经验候选，运行来源和知识审批分别记录",
+  "spec": {
+    "tier": "entry",
+    "fields": {
+      "record_id": {
+        "kind": "text",
+        "required": true
+      },
+      "scope_id": {
+        "kind": "text",
+        "required": true
+      },
+      "condition": {
+        "kind": "text",
+        "required": true
+      },
+      "recommendation": {
+        "kind": "text",
+        "required": true
+      },
+      "rationale": {
+        "kind": "text",
+        "required": true
+      },
+      "attempt_ids": {
+        "kind": "list",
+        "item": {
+          "kind": "text"
+        },
+        "required": true
+      },
+      "counterexamples": {
+        "kind": "list",
+        "item": {
+          "kind": "text"
+        },
+        "required": false
+      },
+      "invalidation": {
+        "kind": "text",
+        "required": true
+      },
+      "confidence": {
+        "kind": "number",
+        "required": true,
+        "min": 0,
+        "max": 1
+      }
+    },
+    "required_facets": [
+      "topic"
+    ],
+    "render": [
+      "record_id",
+      "scope_id",
+      "condition",
+      "recommendation",
+      "rationale",
+      "attempt_ids",
+      "counterexamples",
+      "invalidation",
+      "confidence"
+    ],
+    "review_checklist": [
+      "运行与回执可追溯",
+      "适用范围明确",
+      "统计与语义判断分别标记"
+    ],
+    "require_sources": true
+  }
+}

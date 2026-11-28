@@ -1,0 +1,15 @@
+{
+  "goal": "Review molecular dynamics research on fracture in metallic materials: crack and void mechanisms, microstructure, interatomic potentials and validation, shock and engineering limits, reviews and technical resources.",
+  "agents": 6,
+  "rounds": 100,
+  "request_budget": 12,
+  "max_results": 8,
+  "context_tokens": 4096,
+  "routes": [
+    {"id": "host-mechanisms", "facet": "mechanisms", "queries": ["molecular dynamics metal fracture crack tip dislocation void coalescence review"]},
+    {"id": "host-microstructure", "facet": "microstructure", "queries": ["atomistic simulation intergranular fracture nanocrystalline metal grain boundary twins nickel iron"]},
+    {"id": "host-methods", "facet": "methods", "queries": ["molecular dynamics metal fracture interatomic potential validation limitations strain rate size effects"]},
+    {"id": "host-shock", "facet": "shock", "queries": ["molecular dynamics spallation ductile metals void nucleation coalescence copper tantalum"]},
+    {"id": "host-resources", "facet": "resources", "queries": ["LAMMPS NIST interatomic potentials fracture simulation validation metal documentation"]}
+  ]
+}

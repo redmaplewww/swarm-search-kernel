@@ -1,0 +1,9 @@
+{
+  "mode":"active", "strategy":"traversal",
+  "goal":"Search microscopic fracture mechanisms in metals and alloys, emphasizing atomistic and nanoscale crack initiation, propagation and damage.",
+  "search_context":{"scope":"CORE: metals and alloys at atomic, nanoscale and microstructural scales, including crack-tip dislocations, void nucleation/growth/coalescence, grain/twin boundaries, hydrogen embrittlement, precipitates, loading rate and temperature. ALLOWED EXTENSION: directly relevant microscopic experiments, DFT, atomistic potentials, or multiscale links that explicitly retain metal microscopic fracture. EXCLUDED: standalone macroscopic continuum/phase-field models, polymer/ceramic/rock fracture, hydraulic fracturing, geothermal engineering, and general fracture formulations without metal microscopic mechanisms."},
+  "agents":4, "request_budget":18, "read_budget":30, "expansion_budget":10,
+  "tool_budget":48, "step_size":1, "density":6, "precision":0.65,
+  "pheromone_strength":1, "evaporation":0.1, "max_pending":4, "context_tokens":2200,
+  "routes":[{"id":"host-search","facet":"topic","queries":["atomistic molecular dynamics microscopic fracture mechanisms metals alloys crack void grain boundary"]}]
+}

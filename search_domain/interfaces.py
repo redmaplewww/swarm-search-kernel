@@ -7,6 +7,14 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from .models import CandidateBatch, DomainComponent, GoalSpec, Observation, Option, VerificationResult
 
 
+class HostSearchPending(RuntimeError):
+    """Yield to the host AI without spending an external-request attempt."""
+
+    def __init__(self, request: Mapping[str, Any]) -> None:
+        self.request = dict(request)
+        super().__init__(f"host search required: {self.request['request_id']}")
+
+
 class CandidateGenerator(Protocol):
     def __call__(self, component: DomainComponent, start: int, count: int) -> CandidateBatch: ...
 

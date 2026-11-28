@@ -11,6 +11,7 @@ or executor is an initialization error.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Sequence
@@ -53,6 +54,7 @@ class SearchRequest:
     root_component: str = "root"
     components: Sequence[DomainComponent] = ()
     provider_ids: Sequence[str] = ()
+    provider_weights: Mapping[str, float] = field(default_factory=dict)
     agent_count: int = 4
     agent_roles: Sequence[str] = ("scout", "auditor", "synthesizer", "scout")
     evidence_threshold: float = 0.70
@@ -82,6 +84,9 @@ class SearchRequest:
                 raise SearchInitializationError(f"{name} must be positive")
         if self.error_retry_limit < 0 or self.min_support <= 0:
             raise SearchInitializationError("error_retry_limit/min_support are invalid")
+        for weight in self.provider_weights.values():
+            if isinstance(weight, bool) or not math.isfinite(float(weight)) or float(weight) < 0:
+                raise SearchInitializationError("provider weights must be finite and non-negative")
         try:
             BudgetPolicy(
                 review_budget=self.review_budget,
@@ -180,6 +185,15 @@ class ProviderRegistry:
 
     def ids(self) -> tuple[str, ...]:
         return tuple(sorted(self._definitions))
+
+    def register_host_search(self, search: Optional[Callable[..., Any]] = None,
+                             *, provider_id: str = "host-search") -> None:
+        """Mount host-native search (default weight 8), using a mailbox if needed."""
+        from .host_provider import HostSearchProvider
+
+        self.register(provider_id, lambda plan: HostSearchProvider(
+            plan, search=search, provider_id=provider_id,
+        ), capabilities=("web", "host-native-search", "discovery"))
 
     def matching_ids(self, request: SearchRequest) -> tuple[str, ...]:
         requested = tuple(str(x).strip() for x in request.provider_ids if str(x).strip())
@@ -326,6 +340,14 @@ class SearchSession:
         # committed providers from their capability payloads.
         providers = dict(fresh.coordinator.providers)
         for proposal in coordinator.proposals.values():
+            if proposal.status == "committed" and proposal.kind == "new_evaluator":
+                evaluator_id = str(proposal.payload["evaluator_id"])
+                coordinator.evaluators[evaluator_id] = capability_registry.build_evaluator(
+                    str(proposal.payload["evaluator_factory"]), coordinator.grammar_registry.current,
+                    proposal.payload)
+                coordinator.evaluator_routes.setdefault(evaluator_id, {
+                    "regions": list(proposal.payload.get("regions", [])),
+                    "kinds": list(proposal.payload.get("kinds", []))})
             if proposal.status != "committed" or proposal.kind != "new_candidate_provider":
                 continue
             provider_id = str(proposal.payload.get("provider_id") or "").strip()
@@ -360,6 +382,8 @@ class SearchSession:
             max_steps=request.max_steps,
             max_reviews=request.review_budget,
         )
+        for provider_id, weight in request.provider_weights.items():
+            coordinator.set_provider_weight(provider_id, weight)
         restored_plan = replace(
             fresh.plan,
             goal=ledger.goal,
@@ -512,6 +536,8 @@ class SearchBootstrapper:
             max_steps=plan.policy.max_steps,
             max_reviews=plan.policy.budget.review_budget,
         )
+        for provider_id, weight in request.provider_weights.items():
+            coordinator.set_provider_weight(provider_id, weight)
         return SearchSession(
             plan, ledger, coordinator, engine,
             Path(request.checkpoint_dir) if request.checkpoint_dir else None,

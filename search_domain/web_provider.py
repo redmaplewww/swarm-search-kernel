@@ -1,7 +1,7 @@
 """Provider-backed web search for the generic search bootstrap layer.
 
 This adapter intentionally stays outside the core kernel.  It uses a public
-Bing HTML endpoint for query discovery, keeps cursors, raw responses and
+DuckDuckGo HTML endpoint for query discovery, keeps cursors, raw responses and
 dynamically generated query probes, and turns result pages into ordinary swarm
 options.  A separate executor can fetch and verify each result; discovery is
 never treated as evidence by itself.
@@ -14,6 +14,8 @@ import html
 import json
 import re
 import base64
+import threading
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional
@@ -23,6 +25,11 @@ from urllib.request import Request, urlopen
 from .evidence import canonicalize_reference
 from .models import Observation, Option
 from .swarm import ExpansionBatch, SearchCursor
+
+
+_WEB_REQUEST_LOCK = threading.Lock()
+_LAST_WEB_REQUEST_AT = 0.0
+_WEB_CHALLENGE_UNTIL = 0.0
 
 
 def _stable_id(*parts: object) -> str:
@@ -183,12 +190,30 @@ class WebSearchProvider:
         # provider API when no explicit ID is supplied.
         self.provider_id = str(plan.request.metadata.get("provider_id", "web-search"))
         self.timeout = timeout
+        self.search_engine = str(
+            plan.request.metadata.get("web_search_engine", "duckduckgo")
+        ).strip().lower()
+        if self.search_engine not in {"duckduckgo", "bing"}:
+            raise ValueError(f"unsupported web_search_engine: {self.search_engine}")
+        self.allow_bing_search = plan.request.metadata.get("allow_bing_search", False)
+        if type(self.allow_bing_search) is not bool:
+            raise ValueError("allow_bing_search must be a boolean")
+        self.routing_blocked = self.search_engine == "bing" and not self.allow_bing_search
+        self.provider_weight = 1.0
+        self.request_interval = max(
+            0.0, float(plan.request.metadata.get("web_request_interval_seconds", 1.0))
+        )
+        self.challenge_cooldown = max(
+            0.0, float(plan.request.metadata.get("web_challenge_cooldown_seconds", 30.0))
+        )
         self.output_dir = output_dir
         self.raw_dir = output_dir / "raw" if output_dir else None
         if self.raw_dir:
             self.raw_dir.mkdir(parents=True, exist_ok=True)
         configured = plan.request.metadata.get("query_variants", ())
         self.initial_queries = tuple(str(x).strip() for x in configured if str(x).strip()) or (plan.goal.statement,)
+        self.query_core = str(plan.request.metadata.get("query_core", "")).strip()
+        self.query_roots: Dict[str, str] = {query: query for query in self.initial_queries}
         self.seed_records = [dict(item) for item in plan.request.metadata.get("seed_urls", ())]
         self.seed_batch_size = max(1, int(plan.request.metadata.get("seed_batch_size", 10)))
         raw_max_pages = plan.request.metadata.get("max_pages_per_query", 5)
@@ -220,6 +245,7 @@ class WebSearchProvider:
         self.records: List[Dict[str, Any]] = []
         self.request_log: List[Dict[str, Any]] = []
         self.query_expansion_log: List[Dict[str, Any]] = []
+        self.result_log: List[Dict[str, Any]] = []
 
     def _save(self) -> None:
         if not self.output_dir:
@@ -233,6 +259,9 @@ class WebSearchProvider:
         )
         (self.output_dir / "query_expansions.json").write_text(
             json.dumps(self.query_expansion_log, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (self.output_dir / "result_decisions.json").write_text(
+            json.dumps(self.result_log, ensure_ascii=False, indent=2), encoding="utf-8"
         )
 
     @staticmethod
@@ -252,17 +281,28 @@ class WebSearchProvider:
         base_terms = _query_terms(query)
         counts: Dict[str, int] = {}
         for row in rows:
+            content_terms = set(_text_terms(f"{row.get('title', '')} {row.get('snippet', '')}"))
+            if not _matches_site_constraint(query, row.get("url", "")):
+                continue
+            if (
+                len(base_terms & content_terms) < self.min_query_terms
+                and not self.retain_low_relevance
+            ):
+                continue
             # Titles carry topical terms; snippets often contain boilerplate
             # navigation words that create low-value query branches.
             text = str(row.get("title", "")).lower()
-            for token in _text_terms(text, min_length=2):
+            for token in set(_text_terms(text, min_length=2)):
                 if token not in _STOPWORDS and token not in base_terms:
+                    if self.expansion_term_allowlist and token not in self.expansion_term_allowlist:
+                        continue
                     counts[token] = counts.get(token, 0) + 1
         terms = sorted(counts, key=lambda token: (-counts[token], token))[: self.expansion_terms_per_page]
-        if self.expansion_term_allowlist:
-            terms = [term for term in terms if term in self.expansion_term_allowlist]
         prefix = self._site_prefix(query)
-        query_body = re.sub(r"(?:^|\s)site:[^\s]+", " ", query, flags=re.I)
+        root = self.query_roots.get(query, query)
+        query_body = re.sub(
+            r"(?:^|\s)site:[^\s]+", " ", self.query_core or root, flags=re.I
+        )
         query_body = re.sub(r"\s+", " ", query_body).strip()
         added = 0
         for term in terms:
@@ -273,31 +313,83 @@ class WebSearchProvider:
             ):
                 continue
             queries.append(candidate)
-            self.query_expansion_log.append({"query": candidate, "parent": query, "term": term})
+            self.query_roots[candidate] = root
+            self.query_expansion_log.append({
+                "query": candidate, "parent": query, "root": root, "term": term,
+                "strategy": "core_plus_facet" if self.query_core else "root_plus_facet",
+            })
             added += 1
         return added
 
     def _fetch(self, query: str, page: int) -> tuple[str, List[Dict[str, str]]]:
-        offset = page * 30
-        url = f"https://www.bing.com/search?q={quote_plus(query)}&first={offset + 1}"
-        request = Request(url, headers={"User-Agent": "SwarmSearchKernel/1.0"})
-        record: Dict[str, Any] = {"query": query, "page": page, "url": url}
+        global _LAST_WEB_REQUEST_AT, _WEB_CHALLENGE_UNTIL
+        if self.routing_blocked:
+            raise RuntimeError("Bing search is disabled; explicit allow_bing_search=True is required")
+        offset = page * (10 if self.search_engine == "duckduckgo" else 30)
+        if self.search_engine == "duckduckgo":
+            url = f"https://html.duckduckgo.com/html/?q={quote_plus(query)}&kl=us-en"
+            if offset:
+                url += f"&s={offset}"
+        else:
+            url = f"https://www.bing.com/search?q={quote_plus(query)}&first={offset + 1}"
+        request = Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 Chrome/130.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+        )
+        record: Dict[str, Any] = {
+            "query": query, "page": page, "engine": self.search_engine, "url": url
+        }
+        challenge_detected = False
         try:
-            with urlopen(request, timeout=self.timeout) as response:
-                body = response.read()
-                record["status"] = int(getattr(response, "status", 200))
+            with _WEB_REQUEST_LOCK:
+                if (
+                    self.search_engine == "duckduckgo"
+                    and time.monotonic() < _WEB_CHALLENGE_UNTIL
+                ):
+                    raise RuntimeError("DuckDuckGo paused after an anti-bot challenge")
+                delay = self.request_interval - (time.monotonic() - _LAST_WEB_REQUEST_AT)
+                if delay > 0:
+                    time.sleep(delay)
+                _LAST_WEB_REQUEST_AT = time.monotonic()
+                with urlopen(request, timeout=self.timeout) as response:
+                    body = response.read()
+                    record["status"] = int(getattr(response, "status", 200))
             text = body.decode("utf-8", errors="replace")
-            parser = _BingResultParser()
-            parser.feed(text)
             record["bytes"] = len(body)
-            record["results"] = len(parser.results)
             if self.raw_dir:
                 raw_path = self.raw_dir / f"{len(self.request_log) + 1:04d}.html"
                 raw_path.write_bytes(body)
                 record["raw_file"] = str(raw_path.name)
+            if self.search_engine == "duckduckgo" and (
+                record.get("status") == 202
+                or "anomaly.js" in text.lower()
+                or "bots use duckduckgo too" in text.lower()
+            ):
+                challenge_detected = True
+                raise RuntimeError("DuckDuckGo returned an anti-bot challenge")
+            parser = _ResultParser() if self.search_engine == "duckduckgo" else _BingResultParser()
+            parser.feed(text)
+            record["results"] = len(parser.results)
+            if not parser.results and not any(
+                marker in text.lower()
+                for marker in ("no-results", "no results found", "there are no results")
+            ):
+                raise RuntimeError(
+                    f"{self.search_engine} returned no recognizable search results; "
+                    "response may be blocked or its markup changed"
+                )
             return text, parser.results
         except Exception as exc:
             record["error"] = f"{type(exc).__name__}: {exc}"
+            if challenge_detected:
+                with _WEB_REQUEST_LOCK:
+                    _WEB_CHALLENGE_UNTIL = time.monotonic() + self.challenge_cooldown
             # Let the swarm coordinator apply its retry policy.  Returning an
             # empty page here would falsely mark a transport outage as a
             # completed query and silently terminate an open-world route.
@@ -309,10 +401,11 @@ class WebSearchProvider:
     def __call__(self, region: Any, cursor: SearchCursor, agent: Any, coordinator: Any) -> ExpansionBatch:
         state = dict(cursor.metadata)
         seed_index = int(state.get("seed_index", 0))
+        query_modes = {"bing-html", "web-html"}
         # Only the initial/seed cursor may enter the curated seed phase.  A
         # query cursor intentionally has no ``seed_index`` key; treating its
         # missing key as zero would replay the first seed batch forever.
-        if cursor.mode != "bing-html" and seed_index < len(self.seed_records):
+        if cursor.mode not in query_modes and seed_index < len(self.seed_records):
             rows = self.seed_records[seed_index:seed_index + self.seed_batch_size]
             options: List[Option] = []
             duplicates = 0
@@ -351,23 +444,48 @@ class WebSearchProvider:
                 notes=f"seed urls; next_seed_index={next_index}",
             )
         queries = [str(item) for item in state.get("queries", self.initial_queries) if str(item).strip()]
+        self.query_roots.update(state.get("query_roots", {}))
         query_index = int(state.get("query_index", 0))
-        page = int(state.get("page", 0))
-        while query_index < len(queries):
+        query_pages = [int(item) for item in state.get("query_pages", ())]
+        if len(query_pages) < len(queries):
+            query_pages.extend([0] * (len(queries) - len(query_pages)))
+        if not state.get("query_pages") and 0 <= query_index < len(queries):
+            query_pages[query_index] = int(state.get("page", 0))
+        exhausted_queries = {int(item) for item in state.get("exhausted_queries", ())}
+
+        def next_active_index(start: int) -> Optional[int]:
+            for offset in range(len(queries)):
+                index = (start + offset) % len(queries)
+                if index not in exhausted_queries:
+                    return index
+            return None
+
+        if query_index >= len(queries) or query_index in exhausted_queries:
+            next_active = next_active_index(query_index)
+            query_index = next_active if next_active is not None else len(queries)
+        if query_index < len(queries):
             query = queries[query_index]
+            page = query_pages[query_index]
             _, rows = self._fetch(query, page)
             options: List[Option] = []
             duplicates = 0
             filtered = 0
             terms = _query_terms(query)
-            for row in rows[: self.page_size]:
+            for rank, row in enumerate(rows[: self.page_size], 1):
                 raw_url = row.get("url", "")
                 url = canonicalize_reference(raw_url) if raw_url else ""
+                decision = {
+                    **row, "url": url, "query": query, "page": page, "rank": rank,
+                    "engine": self.search_engine,
+                }
+                self.result_log.append(decision)
                 if not url or url in self.seen_urls:
+                    decision["decision"] = "invalid_url" if not url else "duplicate"
                     duplicates += 1
                     continue
                 site_mismatch = not _matches_site_constraint(query, url)
                 if site_mismatch and not self.retain_site_mismatch:
+                    decision["decision"] = "site_mismatch"
                     filtered += 1
                     continue
                 content_terms = set(_text_terms(
@@ -375,10 +493,13 @@ class WebSearchProvider:
                     min_length=2,
                 ))
                 overlap = len(terms & content_terms)
+                decision["relevance_terms"] = overlap
                 if overlap < self.min_query_terms and not self.retain_low_relevance:
+                    decision["decision"] = "low_term_overlap"
                     filtered += 1
                     continue
                 self.seen_urls.add(url)
+                decision["decision"] = "retained"
                 option_id = "web-" + _stable_id(url)
                 record = {
                     "option_id": option_id,
@@ -405,35 +526,43 @@ class WebSearchProvider:
                     evidence_refs=[url],
                 ))
             generated = self._expand_queries(query, rows, queries)
+            if len(query_pages) < len(queries):
+                query_pages.extend([0] * (len(queries) - len(query_pages)))
             next_page = page + 1
-            rotate_page = (
+            query_pages[query_index] = next_page
+            query_finished = (
                 not rows
                 or (self.max_pages is not None and next_page >= self.max_pages)
-                or (self.max_pages is None and next_page >= self.page_quantum)
             )
-            if rotate_page:
-                next_index, next_page = query_index + 1, 0
-                # Keep the route open in unbounded mode.  Once the current
-                # queue tail is reached, start another fair cycle; newly
-                # generated queries are appended before that cycle begins.
-                if self.max_pages is None and next_index >= len(queries):
-                    next_index = 0
+            if query_finished:
+                exhausted_queries.add(query_index)
+            rotate_query = query_finished or next_page % self.page_quantum == 0
+            if rotate_query:
+                next_active = next_active_index((query_index + 1) % max(1, len(queries)))
+                next_index = next_active if next_active is not None else len(queries)
             else:
                 next_index = query_index
-            exhausted = (
-                self.max_pages is not None
-                and next_index >= len(queries)
-                and (self.max_query_variants is None or len(queries) < self.max_query_variants)
-            )
-            truncated = (
+            all_queries_finished = len(exhausted_queries) >= len(queries)
+            truncated = bool(
                 self.max_query_variants is not None
                 and len(queries) >= self.max_query_variants
-                and next_index >= len(queries)
+                and all_queries_finished
+            )
+            exhausted = all_queries_finished and not truncated
+            next_page_for_cursor = (
+                query_pages[next_index] if next_index < len(query_pages) else 0
             )
             next_cursor = SearchCursor(
-                provider_id=self.provider_id, mode="bing-html",
+                provider_id=self.provider_id, mode="web-html",
                 offset=cursor.offset + len(rows), query=query,
-                metadata={"query_index": next_index, "page": next_page, "queries": queries},
+                metadata={
+                    "query_index": next_index,
+                    "page": next_page_for_cursor,
+                    "queries": queries,
+                    "query_pages": query_pages,
+                    "exhausted_queries": sorted(exhausted_queries),
+                    "query_roots": dict(self.query_roots),
+                },
             )
             self._save()
             return ExpansionBatch(
@@ -447,7 +576,11 @@ class WebSearchProvider:
                 truncated=truncated,
                 paused=truncated,
                 progress=True,
-                notes=f"query={query}; page={page}; generated_queries={generated}; query_count={len(queries)}; next_query_index={next_index}",
+                notes=(
+                    f"engine={self.search_engine}; query={query}; page={page}; "
+                    f"generated_queries={generated}; query_count={len(queries)}; "
+                    f"next_query_index={next_index}"
+                ),
             )
         return ExpansionBatch(cursor=cursor, exhausted=True, notes="all configured query variants searched")
 
@@ -471,6 +604,12 @@ class WebEvidenceExecutor:
         self.records: List[Dict[str, Any]] = []
         if output_dir:
             output_dir.mkdir(parents=True, exist_ok=True)
+            previous = output_dir / "executions.json"
+            if previous.exists():
+                self.records = json.loads(previous.read_text(encoding="utf-8"))
+                if not isinstance(self.records, list) or any(not isinstance(row, dict) for row in self.records):
+                    raise ValueError("invalid executor checkpoint")
+                self.fetches = sum(row.get("error") != "fetch_budget_reached" for row in self.records)
 
     def __call__(self, option: Option, goal: Any) -> Observation:
         url = option.evidence_refs[0] if option.evidence_refs else ""
