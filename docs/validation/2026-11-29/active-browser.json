@@ -1,0 +1,12 @@
+{
+  "ok": true,
+  "checks": [
+    "real replay matches actions, regions, effects, assessments and rejected proposal",
+    "active keyframes, failure filtering and 390px layout",
+    "schema3 roundtrip preserves actions and report with read-only import",
+    "fixture pause, retry, budget deferral, budget increase and external handoff",
+    "import clears stale queue and controls"
+  ],
+  "browser_errors": [],
+  "campaign": "md_fracture_active_2026-11-09"
+}

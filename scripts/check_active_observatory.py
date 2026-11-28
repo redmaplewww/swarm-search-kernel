@@ -11,7 +11,7 @@ from threading import Thread
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import expect, sync_playwright
 from search_domain.actions import run_lock
 from search_domain.campaign import start
 from search_domain.workflow import ActiveWorkflow, advance, control
@@ -106,8 +106,8 @@ def main():
                 assert package["actions"] == data["actions"]
                 page.locator("#importTrace").set_input_files(str(export))
                 page.wait_for_function("document.querySelector('#modeLabel').textContent.includes('来源未验证')")
-                assert page.locator("#pauseWorkflow").is_disabled()
-                assert page.locator("#actionRows tr").count() == len(data["actions"])
+                expect(page.locator("#pauseWorkflow")).to_be_disabled()
+                expect(page.locator("#actionRows tr")).to_have_count(len(data["actions"]))
                 checks.append("schema3 roundtrip preserves actions and report with read-only import")
 
                 load("browser_fixture")

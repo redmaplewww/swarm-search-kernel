@@ -1,0 +1,14 @@
+{
+  "checks": [
+    "saved real AI assessments replay their entire examined pools",
+    "pheromone scale, coverage breakdown and historical score fallback preserve original replay",
+    "real replay matches origin, shared deduplication, graph layers and walker paths",
+    "390px graph and controls stay within the viewport",
+    "new selections expose additive scores, graph distances and clickable alternatives",
+    "AI query correction, paper identity and per-result decisions are visible",
+    "query layers, candidate counts and replay links render on desktop and 390px",
+    "parameter changes resume the retained low-score branch at the new density",
+    "normal creation preserves the explicit research scope"
+  ],
+  "errors": []
+}

@@ -1,0 +1,17 @@
+{
+  "ok": true,
+  "checks": [
+    "real campaign/source/ledger counts match",
+    "review filters and empty results",
+    "node detail, single step and timeline history",
+    "process keyframes map to recorded states",
+    "report text, export and import roundtrip",
+    "source strings escape HTML and unsafe links",
+    "invalid start reports error without a synthetic run",
+    "desktop and 390px layout without page overflow",
+    "legacy event bridge receives SSE without claiming campaign provenance",
+    "demo is explicit and cannot contaminate real replay"
+  ],
+  "browser_errors": [],
+  "campaign": "md_fracture_host_campaign_2026-11-01"
+}

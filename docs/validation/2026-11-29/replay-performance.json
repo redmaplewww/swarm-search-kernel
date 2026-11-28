@@ -1,0 +1,9 @@
+{
+  "frames": 200,
+  "idle_paints_in_2_seconds": 0,
+  "idle_main_thread_seconds": 0.0010279999999980305,
+  "js_heap_bytes": 82114848,
+  "replay_response_bytes": 15300297,
+  "load_seconds": 51.738996499974746,
+  "errors": []
+}

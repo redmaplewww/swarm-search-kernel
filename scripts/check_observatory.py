@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 from threading import Thread
 from http.server import ThreadingHTTPServer
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from playwright.sync_api import expect, sync_playwright
@@ -32,7 +33,10 @@ def main():
             page.on("response",lambda response:errors.append(f"HTTP {response.status}: {response.url}")
                     if response.status>=400 and not response.url.endswith('/favicon.ico')
                     and not (response.status==400 and response.url.endswith('/api/run')) else None)
-            page.goto(args.url, wait_until="domcontentloaded")
+            initial_url = urlsplit(args.url)
+            query = dict(parse_qsl(initial_url.query))
+            query["run"] = args.campaign
+            page.goto(initial_url._replace(query=urlencode(query)).geturl(), wait_until="domcontentloaded")
             page.wait_for_function(
                 "id => Array.from(document.querySelector('#runSelect').options).some(option => option.value === id)",
                 arg=args.campaign, timeout=120_000,
