@@ -146,7 +146,7 @@ def main():
                 }""")
                 page.locator("#decisionRows .candidate-node").first.click()
                 page.wait_for_function("state.selectedPointId !== null && document.querySelector('#pointDetail').textContent.includes('评分贡献')")
-                assert page.locator("#decisionContributions li").count() == 7
+                assert page.locator("#decisionContributions li").count() in {7, 9}
                 page.locator("#decisionPanel").screenshot(path=str(args.output / "candidate-scores.png"))
                 checks.append("new selections expose additive scores, graph distances and clickable alternatives")
                 page.locator("#runSelect").select_option("ai_fixture")

@@ -1,6 +1,6 @@
 """Public API for the long-horizon search-domain engine."""
 
-from .adapters import vectorize_goal
+from .adapters import vectorize_goal, vectorize_text
 from .engine import SearchEngine
 from .budget import BudgetMeter, BudgetPolicy
 from .evidence import CanonicalSource, EvidenceLedger, ObservationRecord, SourceHit, canonicalize_reference
@@ -69,7 +69,7 @@ __all__ = [
     "BridgeGenerator", "CandidateBatch", "CandidateGenerator", "DomainComponent", "EvidenceVerifier",
     "EventSink", "Executor", "GoalSpec", "Observation", "Option", "OptionStatus", "ProgressiveScheduler",
     "SearchConfig", "SearchEngine", "SearchLedger", "SearchReport", "VerificationResult", "Verifier", "parse_goal",
-    "parse_observation", "parse_option", "vectorize_goal", "AgentState", "DiscoveryProposal", "DomainRegion",
+    "parse_observation", "parse_option", "vectorize_goal", "vectorize_text", "AgentState", "DiscoveryProposal", "DomainRegion",
     "SwarmCoordinator", "SwarmReport", "SwarmSearchEngine", "ExpansionProvider", "DISCOVERY_INPUT_SCHEMA",
     "OBSERVATION_OUTPUT_SCHEMA", "SWARM_REPORT_SCHEMA", "SearchCursor", "ExpansionBatch", "ExpansionStats",
     "SEARCH_CURSOR_SCHEMA", "EXPANSION_BATCH_SCHEMA",

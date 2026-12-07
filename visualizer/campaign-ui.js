@@ -13,6 +13,7 @@ const hostStageLabel = {
 const laneLabel = {outer: '外层检索', inner: '内层补查', oldest: '积压补查', read: '证据复核', expand: '邻域展开'};
 let campaign = null, sourceRows = [], liveEvents = null;
 let actionRows = [], controlBusy = false;
+let loadSeq = 0, activeLoadAbort = null;
 let traceFrames = null, traceLength = -1, activeTraceTick = null;
 let queryReplayFrames = null, queryReplayLength = -1, queryReplayIndex = new Map(), renderedQueryFeedback = null;
 $('traceTicks').onclick = event => {
@@ -24,8 +25,9 @@ $('traceTicks').onclick = event => {
 };
 
 function showError(error) { $('errorBox').hidden = !error; $('errorBox').textContent = error ? String(error.message || error) : ''; }
-async function api(url, payload) {
-  const response = await fetch(url, payload === undefined ? {} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+async function api(url, payload, signal) {
+  const options = payload === undefined ? {signal} : {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload),signal};
+  const response = await fetch(url, options);
   const data = await response.json();
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
@@ -72,7 +74,7 @@ function updateUI(frame) {
   const node = frame.nodes.find(n=>n.id===state.selectedPointId);
   $('pointDetail').classList.toggle('empty', !node);
   $('pointState').textContent = node ? node.status : '点击节点';
-  $('pointDetail').innerHTML = node ? `<div class="point-title"><strong>${esc(node.title)}</strong></div><p class="point-content">${esc(node.content)}</p><div class="point-facts"><span><small>账本状态</small><b>${esc(node.status)}</b></span><span><small>证据级别</small><b>${esc(node.evidence_level)}</b></span><span><small>信息素</small><b>${Number(frame.pheromone[node.id]||0).toFixed(2)}</b></span></div>${frame.traversal?`<p>距原点 D${Number(node.depth)} · 访问 ${Number(node.visits)} 次 · 展开 ${Number(node.expansions)} 次 · 抑制强度 ${Number(node.pheromone||0).toFixed(3)}</p><p>评分贡献 ${(-Number(frame.traversal.parameters.pheromone_strength) * Number(node.pheromone || 0)).toFixed(3)} · 最近沉积动作 #${Number(node.marked_at)} · 每完成动作蒸发 ${Number(frame.traversal.parameters.evaporation) * 100}%</p>`:''}<p>${esc(node.executed_query || node.query)}</p>${node.work_id ? `<p>论文组访问 ${Number(node.group_visits || 0)} 次 · ${(node.source_aliases || []).length} 个入口${node.alias_of ? ` · 共用节点 ${esc(node.alias_of)}` : ""}</p>` : ""}<a href="${esc(safeUrl(node.source))}" target="_blank" rel="noopener noreferrer">${esc(node.source)}</a><p>${esc((node.claims||[]).join('；'))}</p><small>${esc(node.work_id||'研究实体未识别')}</small>` : '<p>点击节点，检查当时的来源、主题复核与共享记忆。</p>';
+  $('pointDetail').innerHTML = node ? `<div class="point-title"><strong>${esc(node.title)}</strong></div><p class="point-content">${esc(node.content)}</p><div class="point-facts"><span><small>账本状态</small><b>${esc(node.status)}</b></span><span><small>访问状态</small><b>${esc(node.access_state ?? node.evidence_level)}</b></span><span><small>信息素</small><b>${Number(frame.pheromone[node.id]||0).toFixed(2)}</b></span></div>${frame.traversal?`<p>距原点 D${Number(node.depth)} · 访问 ${Number(node.visits)} 次 · 展开 ${Number(node.expansions)} 次 · 抑制强度 ${Number(node.pheromone||0).toFixed(3)}</p><p>评分贡献 ${(-Number(frame.traversal.parameters.pheromone_strength) * Number(node.pheromone || 0)).toFixed(3)} · 最近沉积动作 #${Number(node.marked_at)} · 每完成动作蒸发 ${Number(frame.traversal.parameters.evaporation) * 100}%</p>`:''}<p>${esc(node.executed_query || node.query)}</p>${node.work_id ? `<p>论文组访问 ${Number(node.group_visits || 0)} 次 · ${(node.source_aliases || []).length} 个入口${node.alias_of ? ` · 共用节点 ${esc(node.alias_of)}` : ""}</p>` : ""}<a href="${esc(safeUrl(node.source))}" target="_blank" rel="noopener noreferrer">${esc(node.source)}</a><p>${esc((node.claims||[]).join('；'))}</p><small>${esc(node.work_id||'研究实体未识别')}</small>` : '<p>点击节点，检查当时的来源、主题复核与共享记忆。</p>';
   $('traceSummary').textContent = `${frame.kind} · ${frame.reason||frame.stop_reason||frame.provider_id||'kernel'}`;
   if (traceFrames !== state.frames || traceLength !== state.frames.length) {
     $('traceTicks').innerHTML = state.frames.map((event, index) => `<span class="trace-tick ${event.status === 'verified' ? 'verified' : event.status === 'blocked' ? 'rejected' : ''}" data-frame="${index}" title="${esc(event.kind)} #${esc(event.seq)}"></span>`).join('');
@@ -96,7 +98,7 @@ function renderSources() {
   const term = $('sourceSearch').value.toLowerCase(), filter = $('sourceFilter').value;
   const rows = sourceRows.filter(s=>(filter==='all'||(s.review?.decision||'pending')===filter) && JSON.stringify(s).toLowerCase().includes(term));
   $('sourceCount').textContent = `${rows.length} / ${sourceRows.length} URL`;
-  $('sourceRows').innerHTML = rows.map(s=>`<tr><td><a href="${esc(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer">${esc(s.title)}</a><small>${esc(s.url)}</small><details><summary>${(s.queries||[]).length} 条入账查询</summary>${(s.queries||[]).map(q=>`<p>${esc(q)}</p>`).join('')}<small>${esc((s.providers||[]).join(' / '))}</small></details></td><td>${esc(decisionLabel[s.review?.decision||'pending'])}<small>${esc(s.review?.evidence_level||'search_snippet')}</small><small>当前评估 ${esc(s.review?.evaluation_status||'未执行动态评估')}</small><small>${esc(s.review?.work_id||'未归并研究实体')}</small></td><td><p>${esc(s.review?.rationale||'仅有检索摘要，尚未内容复核。')}</p>${(s.review?.claims||[]).map(c=>`<p>${esc(c)}</p>`).join('')}${s.review?`<details><summary>证据摘录与记录</summary><p>${esc(s.review.source_excerpt)}</p><small>${esc(s.review.read_ref)}</small></details>`:''}</td></tr>`).join('') || '<tr><td colspan="3">没有符合筛选条件的来源</td></tr>';
+  $('sourceRows').innerHTML = rows.map(s=>`<tr><td><a href="${esc(safeUrl(s.url))}" target="_blank" rel="noopener noreferrer">${esc(s.title)}</a><small>${esc(s.url)}</small><details><summary>${(s.queries||[]).length} 条入账查询</summary>${(s.queries||[]).map(q=>`<p>${esc(q)}</p>`).join('')}<small>${esc((s.providers||[]).join(' / '))}</small></details></td><td>${esc(decisionLabel[s.review?.decision||'pending'])}<small>${esc(s.review?.access_state ?? s.review?.evidence_level ?? 'pending')}</small><small>当前评估 ${esc(s.review?.evaluation_status||'未执行动态评估')}</small><small>${esc(s.review?.work_id||'未归并研究实体')}</small></td><td><p>${esc(s.review?.rationale||'仅有检索摘要，尚未内容复核。')}</p>${(s.review?.claims||[]).map(c=>`<p>${esc(c)}</p>`).join('')}${s.review?`<details><summary>证据摘录与记录</summary><p>${esc(s.review.source_excerpt)}</p><small>${esc(s.review.read_ref)}</small></details>`:''}</td></tr>`).join('') || '<tr><td colspan="3">没有符合筛选条件的来源</td></tr>';
 }
 function renderSummary(summary) {
   if (summary) {
@@ -167,10 +169,11 @@ $('queryFeedbackList').onclick = event => {
 };
 function renderWorkflow(workflow) {
   const boundary = workflow.boundary;
+  const finalizedText = workflow.finalized ? ` · 已封存锁定（${workflow.finalized.stop_reason}）` : '';
   const boundaryText = boundary ? ` · 外层观测 ${boundary.current_searches}/${boundary.required_searches} · 连续低收益窗口 ${boundary.low_streak}/${boundary.required_low_windows}` : '';
   $('workflowSummary').textContent = workflow.traversal
-    ? `搜索 ${workflow.usage.search || 0} · 阅读 ${workflow.usage.read || 0} · 邻域展开 ${workflow.usage.expand || 0} · 工具调用 ${workflow.tool_calls_used}${boundary ? '' : ' / ' + workflow.tool_budget} · ${hostStageLabel[workflow.stop_reason] || workflow.stop_reason}${boundaryText}`
-    : `Epoch ${workflow.epoch} · 已执行动作 ${workflow.actions_used} · 工具计量 ${workflow.tool_calls_used} / ${workflow.tool_budget} · ${workflow.stop_reason}。各类累计用量 ${JSON.stringify(workflow.usage)}。额度 ${JSON.stringify(workflow.limits)}。`;
+    ? `搜索 ${workflow.usage.search || 0} · 阅读 ${workflow.usage.read || 0} · 邻域展开 ${workflow.usage.expand || 0} · 工具调用 ${workflow.tool_calls_used}${boundary ? '' : ' / ' + workflow.tool_budget} · ${hostStageLabel[workflow.stop_reason] || workflow.stop_reason}${finalizedText}${boundaryText}`
+    : `Epoch ${workflow.epoch} · 已执行动作 ${workflow.actions_used} · 工具计量 ${workflow.tool_calls_used} / ${workflow.tool_budget} · ${workflow.stop_reason}${finalizedText}。各类累计用量 ${JSON.stringify(workflow.usage)}。额度 ${JSON.stringify(workflow.limits)}。`;
   for (const option of $('budgetKind').options) {
     option.hidden = Boolean(workflow.traversal) && ['plan_budget','review_budget','challenge_budget'].includes(option.value);
   }
@@ -184,7 +187,7 @@ function renderWorkflow(workflow) {
     ${claim.id === workflow.incumbent ? ' · 当前主结论' : ''}
     ${claim.id === workflow.challenger ? ' · 当前挑战结论' : ''}
   </p>`).join('') || '<p>等待内容提取与结论登记</p>';
-  const writable = Boolean(campaign?.summary?.workflow);
+  const writable = Boolean(campaign?.summary?.workflow && !workflow.finalized);
   renderQueryFeedback(workflow.query_feedback || []);
   for (const id of ['pauseWorkflow', 'resumeWorkflow', 'updateBudget']) {
     $(id).disabled = !writable || controlBusy;
@@ -223,10 +226,11 @@ function renderTraversal(traversal, frame) {
     ? ` · 最深实际检索 D${traversal.max_executed_search_depth}` : '';
   $('traversalSummary').textContent = `外扩边界 D${traversal.wave}${searchDepth} · 最深访问 D${traversal.max_visited_depth} · 已访问 ${traversal.visited} / 已发现 ${traversal.discovered} 点 · 内层待访 ${traversal.inner_gaps} · 外侧待访 ${traversal.outside_wave} · 阈值外 ${traversal.below_precision} · 待展开主题 ${traversal.unexpanded_topics} · 抑制重复发现 ${traversal.duplicates_suppressed} 次。`;
   $('shellRows').innerHTML = traversal.shells.map(shell => `<tr><td>D${Number(shell.depth)}</td><td>${Number(shell.discovered)}</td><td>${Number(shell.visited)}</td><td>${Number(shell.discovered - shell.visited)}</td></tr>`).join('');
-  $('applyTraversal').disabled = !campaign || controlBusy;
+  $('applyTraversal').disabled = !campaign?.summary?.workflow || Boolean(campaign?.summary?.workflow?.finalized) || controlBusy;
 }
 
 const decisionComponents = [
+  ['relevance', '相关性'], ['attraction', '正向招募'],
   ['pheromone', '信息素'], ['distance', '距离'], ['occupancy', '方向占用'], ['depth', '目标层'],
   ['blocked_host', '访问受阻'], ['memory', '记忆'], ['workload', '工作量'],
 ];
@@ -262,7 +266,7 @@ function renderDecision(frame) {
   $('decisionSummary').textContent = `${agent.agent_id} · ${laneLabel[decision.coverage_lane] ? laneLabel[decision.coverage_lane] + ' · ' : ''}第 ${decision.tick} 个已完成动作后选点 · ${chosen.title} · 距上个完成位置 ${chosen.hops} 条关系边 · ${decision.coverage_guard ? '本次优先补最早任务，由最近空闲个体接手' : '本次选择总分最高的个体与任务组合'}。${chosen.path.map(id => names.get(id) || id).join(' → ')}`;
   $('decisionGates').textContent = `可执行任务 ${gates.eligible_actions} · 通过范围及占用检查 ${gates.scope_and_lease_allowed} · D${gates.wave} 内候选 ${gates.inside_wave} · 空闲个体 ${gates.free_workers} · 已占用节点 ${gates.busy_nodes}。显示选中项及最多五项备选，每项备选列出其得分最高的个体。`;
   renderDecisionContributions(chosen);
-  $('decisionRows').innerHTML = [chosen, ...decision.alternatives].map((row, index) => `<tr class="${index === 0 ? 'chosen-candidate' : ''}" data-node="${esc(row.node_id)}"><td><button class="text-button candidate-node" data-node="${esc(row.node_id)}">${index === 0 ? '✓ ' : ''}${esc(row.title)}</button><small>${esc(row.agent_id)} · ${esc(row.kind)} · #${row.seq} · τ ${Number(row.trail).toFixed(3)} · ${row.hops} 边</small></td>${['pheromone','distance','occupancy','depth','blocked_host','memory','workload'].map(key => `<td>${Number(row.components[key]).toFixed(3)}</td>`).join('')}<td><b>${Number(row.score).toFixed(3)}</b></td></tr>`).join('');
+  $('decisionRows').innerHTML = [chosen, ...decision.alternatives].map((row, index) => `<tr class="${index === 0 ? 'chosen-candidate' : ''}" data-node="${esc(row.node_id)}"><td><button class="text-button candidate-node" data-node="${esc(row.node_id)}">${index === 0 ? '✓ ' : ''}${esc(row.title)}</button><small>${esc(row.agent_id)} · ${esc(row.kind)} · #${row.seq} · τ ${Number(row.trail).toFixed(3)} · ${row.hops} 边</small></td>${['relevance','attraction','pheromone','distance','occupancy','depth','blocked_host','memory','workload'].map(key => `<td>${Number.isFinite(row.components[key]) ? Number(row.components[key]).toFixed(3) : '—'}</td>`).join('')}<td><b>${Number(row.score).toFixed(3)}</b></td></tr>`).join('');
   $('decisionRows').querySelectorAll('.candidate-node').forEach(button => button.onclick = () => { state.selectedPointId = button.dataset.node; renderFrame(); });
 }
 function renderRelations(frame) {
@@ -315,8 +319,19 @@ async function listRuns(selectId) {
   return data.campaigns;
 }
 async function loadCampaign(id) {
+  const seq = ++loadSeq;
+  activeLoadAbort?.abort();
+  const controller = new AbortController();
+  activeLoadAbort = controller;
   stopLive(); showError(null);
-  const data = await api(`/api/campaign?id=${encodeURIComponent(id)}&view=replay`);
+  let data;
+  try {
+    data = await api(`/api/campaign?id=${encodeURIComponent(id)}&view=replay`, undefined, controller.signal);
+  } catch (err) {
+    if (err?.name === 'AbortError' || seq !== loadSeq) return;
+    throw err;
+  }
+  if (seq !== loadSeq) return;
   campaign=data; sourceRows=data.sources||[]; actionRows=data.actions||[];
   $('workflowPanel').hidden=!data.summary.workflow;
   $('runId').textContent=id; setMode(data.summary.source_mode==='real'?'real':data.summary.source_mode==='fixture'?'fixture':'external');
@@ -329,8 +344,17 @@ async function loadCampaign(id) {
   }
   $('reportLink').href=`/api/report?id=${encodeURIComponent(id)}`; $('reportLink').hidden=false;
   $('advanceRun').disabled=false;
-  const response=await fetch($('reportLink').href); if(!response.ok)throw new Error('文字报告读取失败');
-  $('reportText').textContent=await response.text();
+  let text;
+  try {
+    const response=await fetch($('reportLink').href, {signal: controller.signal});
+    if(!response.ok)throw new Error('文字报告读取失败');
+    text=await response.text();
+  } catch (err) {
+    if (err?.name === 'AbortError' || seq !== loadSeq) return;
+    throw err;
+  }
+  if (seq !== loadSeq) return;
+  $('reportText').textContent=text;
 }
 async function runCodex() {
   showError(null);
@@ -338,12 +362,14 @@ async function runCodex() {
   await listRuns(result.summary.run_id); await loadCampaign(result.summary.run_id);
 }
 async function runDemo() {
+  ++loadSeq; activeLoadAbort?.abort(); activeLoadAbort=null;
   stopLive(); campaign=null; sourceRows=[]; actionRows=[];renderActions(); renderSources();renderSummary(null); $('reportText').textContent='合成演示不生成研究报告。';$('reportLink').hidden=true;$('advanceRun').disabled=true;
   await api('/api/demo',{agents:6,rounds:12});loadFrames([]);setMode('demo');
   liveEvents=new EventSource('/api/events');
   liveEvents.addEventListener('frame',e=>{const raw=JSON.parse(e.data);if(raw.source_mode!=='demo')return;if(state.frames.some(f=>f.seq===raw.seq&&f.run_id===raw.run_id))return;state.frames.push(normalizedFrame(raw,state.frames.length));state.cursor=state.frames.length-1;$('runId').textContent=raw.run_id;renderFrame();});
 }
 async function connectBridge() {
+  ++loadSeq; activeLoadAbort?.abort(); activeLoadAbort=null;
   stopLive();campaign=null;sourceRows=[];actionRows=[];renderActions();renderSources();renderSummary(null);setMode('external');
   $('reportText').textContent='实时事件桥不提供持久 campaign 来源表和文字报告。';$('reportLink').hidden=true;$('advanceRun').disabled=true;
   const accept=raw=>{
@@ -399,6 +425,7 @@ $('sourceSearch').oninput=renderSources;$('sourceFilter').onchange=renderSources
 $('importTrace').onchange=guard(async()=>{
   const file=$('importTrace').files[0];if(!file)return;if(file.size>100*1024*1024)throw new Error('事件包超过 100 MB');
   const data=JSON.parse(await file.text());if(!Array.isArray(data.frames)||data.frames.some(f=>!Array.isArray(f.nodes)||!Array.isArray(f.agents)))throw new Error('事件包缺少 frames/nodes/agents');
+  ++loadSeq;activeLoadAbort?.abort();activeLoadAbort=null;
   stopLive();campaign=null;actionRows=data.actions||[];renderActions();state.playing=false;loadFrames(data.frames);sourceRows=data.sources||[];renderSources();renderSummary(data.summary);setMode('external');$('runId').textContent=data.run_id||file.name;$('reportLink').hidden=true;$('reportText').textContent=data.report||'导入包不包含服务器文字报告。';$('advanceRun').disabled=true;
 });
 $('playToggle').onclick=()=>{state.playing=!state.playing;state.lastTick=0;$('playToggle').textContent=state.playing?'Ⅱ':'▶';renderFrame();};

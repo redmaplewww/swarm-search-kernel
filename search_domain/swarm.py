@@ -203,11 +203,12 @@ class AgentState:
     current_node: Optional[str] = None
     energy: float = 1.0
     exploration_rate: float = 0.35
-    sensor_radius: int = 1
+    sensor_radius: int = 2
     local_memory: List[str] = field(default_factory=list)
     path_history: List[str] = field(default_factory=list)
     status: str = "idle"
     discoveries: int = 0
+    metabolic_resets: int = 0
 
     def remember(self, item: str, limit: int = 64) -> None:
         item = str(item).strip()
@@ -228,6 +229,7 @@ class AgentState:
             "path_history": list(self.path_history),
             "status": self.status,
             "discoveries": self.discoveries,
+            "metabolic_resets": self.metabolic_resets,
         }
 
 
@@ -251,6 +253,8 @@ class DiscoveryProposal:
     status: str = "proposed"
     goal_version: int = 1
     domain_version: int = 1
+    support_strengths: Dict[str, float] = field(default_factory=dict)
+    challenge_strengths: Dict[str, float] = field(default_factory=dict)
 
     @property
     def support_count(self) -> int:
@@ -278,6 +282,8 @@ class DiscoveryProposal:
             "status": self.status,
             "goal_version": self.goal_version,
             "domain_version": self.domain_version,
+            "support_strengths": dict(self.support_strengths),
+            "challenge_strengths": dict(self.challenge_strengths),
         }
 
 
@@ -363,6 +369,9 @@ class SwarmCoordinator:
         self.regions: Dict[str, DomainRegion] = {}
         self.agents: Dict[str, AgentState] = {}
         self.pheromone: Dict[str, float] = {}
+        self.inhibition: Dict[str, float] = {}
+        self.region_pheromone: Dict[str, float] = {}
+        self.pheromone_max: float = 5.0
         self.novelty: Dict[str, float] = {}
         self.visit_density: Dict[str, int] = {}
         self.proposals: Dict[str, DiscoveryProposal] = {}
@@ -906,32 +915,104 @@ class SwarmCoordinator:
             raise RuntimeError("boundary probe was rejected without a deduplicated option")
         return self.ledger.options[existing_id]
 
+    def _ancestor_pheromone(self, option: Option, max_hops: int = 4, gamma: float = 0.60) -> float:
+        total = 0.0
+        cursor = option.parent_id
+        seen: set[str] = {option.option_id}
+        for hop in range(max_hops):
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+            total += (gamma ** hop) * self.pheromone.get(cursor, 0.0)
+            parent_opt = self.ledger.options.get(cursor)
+            cursor = parent_opt.parent_id if parent_opt is not None else None
+        return min(self.pheromone_max, total)
+
+    def _option_distance(self, agent: AgentState, option: Option, max_hops: int = 6) -> int:
+        if not agent.current_node or agent.current_node == option.option_id:
+            return 0 if (not agent.current_region or agent.current_region == option.component_id) else 2
+        if option.parent_id == agent.current_node:
+            return 1
+        # Check short lineage locality first before falling back to region distance.
+        ancestors_a: Dict[str, int] = {}
+        cur: Optional[str] = agent.current_node
+        for d in range(max_hops):
+            if not cur or cur in ancestors_a:
+                break
+            ancestors_a[cur] = d
+            opt = self.ledger.options.get(cur)
+            cur = opt.parent_id if opt is not None else None
+        cur = option.option_id
+        for d in range(max_hops):
+            if not cur:
+                break
+            if cur in ancestors_a:
+                return ancestors_a[cur] + d
+            opt = self.ledger.options.get(cur)
+            cur = opt.parent_id if opt is not None else None
+        if agent.current_region == option.component_id:
+            return 2
+        current_reg = self.regions.get(agent.current_region or "")
+        if current_reg and option.component_id in current_reg.neighbors:
+            return 3
+        return 4
+
     def _score(self, agent: AgentState, option: Option) -> float:
         visits = self.visit_density.get(option.option_id, 0)
         novelty = self.novelty.get(option.option_id, 1.0 / (1.0 + visits))
         pheromone = self.pheromone.get(option.option_id, 0.0)
-        parent_pheromone = self.pheromone.get(option.parent_id, 0.0) if option.parent_id else 0.0
+        ancestor_pheromone = self._ancestor_pheromone(option)
+        region_trail = self.region_pheromone.get(option.component_id, 0.0)
+        local_inhibition = self.inhibition.get(option.option_id, 0.0) + (
+            0.5 * self.inhibition.get(option.parent_id, 0.0) if option.parent_id else 0.0
+        )
         region = self._region(option.component_id)
         goal_vector = self.ledger.goal.intent_vector
-        if goal_vector and option.vector:
-            shared = set(goal_vector) & set(option.vector)
-            alignment = sum(goal_vector[key] * option.vector[key] for key in shared)
-            norm_goal = math.sqrt(sum(value * value for value in goal_vector.values()))
-            norm_option = math.sqrt(sum(value * value for value in option.vector.values()))
+        if goal_vector:
+            from .adapters import vectorize_text
+            option_vector = option.vector or vectorize_text(option.title)
+        else:
+            option_vector = option.vector
+        if goal_vector and option_vector:
+            # Exclude structural summary counts when computing topical cosine alignment.
+            structural = {"token_count", "unique_token_count"}
+            g_keys = {k for k in goal_vector if k not in structural} if any(k not in structural for k in goal_vector) else set(goal_vector)
+            o_keys = {k for k in option_vector if k not in structural} if any(k not in structural for k in option_vector) else set(option_vector)
+            shared = g_keys & o_keys
+            alignment = sum(goal_vector[key] * option_vector[key] for key in shared)
+            norm_goal = math.sqrt(sum(goal_vector[k] * goal_vector[k] for k in g_keys))
+            norm_option = math.sqrt(sum(option_vector[k] * option_vector[k] for k in o_keys))
             alignment = alignment / max(1e-9, norm_goal * norm_option)
         else:
             alignment = 0.0
         gain = option.expected_gain * (0.5 + option.uncertainty)
         cost = max(0.1, option.cost * (1.0 + option.risk))
         exploration = agent.exploration_rate * novelty
-        role_bonus = {"scout": 0.20 * option.uncertainty, "bridge": 0.20 * float(option.kind == "bridge"),
-                      "auditor": 0.15 * float(bool(option.evidence_refs)), "forager": 0.10 * option.expected_gain}.get(agent.role, 0.0)
+        role_bonus = {
+            "scout": 0.20 * option.uncertainty + 0.10 * region.unknown_boundary,
+            "bridge": 0.25 * float(option.kind == "bridge"),
+            "auditor": 0.15 * float(bool(option.evidence_refs)),
+            "forager": 0.15 * option.expected_gain + 0.10 * ancestor_pheromone,
+            "synthesizer": 0.15 * float(len(option.evidence_refs) > 1 or option.kind == "bridge"),
+        }.get(agent.role, 0.0)
         memory_penalty = 0.10 if option.title in agent.local_memory else 0.0
-        energy_penalty = max(0.0, option.cost - agent.energy)
+        hops = self._option_distance(agent, option)
+        beyond_sensor = max(0, hops - max(1, agent.sensor_radius))
+        locality_penalty = 0.0 if agent.role in {"scout", "bridge"} else 0.12 * beyond_sensor
+        if agent.energy < 0.15:
+            # Fatigued individuals pivot toward open boundaries / new regions rather than stalling.
+            metabolic_term = (
+                0.25 * region.unknown_boundary
+                + 0.15 * float(option.component_id != agent.current_region or option.kind in {"boundary_probe", "bridge"})
+                - 0.15 * max(0.0, option.cost - 1.0)
+            )
+        else:
+            metabolic_term = -0.15 * max(0.0, option.cost - 1.0 - agent.energy)
         boundary_bonus = 0.15 * region.unknown_boundary
-        return (gain / cost + exploration + 0.15 * (pheromone + parent_pheromone)
+        stigmergy = 0.20 * (pheromone + ancestor_pheromone) + 0.05 * region_trail - 0.25 * local_inhibition
+        return (gain / cost + exploration + stigmergy
                 + 0.25 * alignment + role_bonus + boundary_bonus
-                - memory_penalty - energy_penalty)
+                + metabolic_term - memory_penalty - locality_penalty)
 
     def choose_move(self, agent_id: str, options: Sequence[Option]) -> Optional[Option]:
         if not options:
@@ -948,11 +1029,21 @@ class SwarmCoordinator:
         scored = [(self._score(agent, option), option) for option in options]
         scored.sort(key=lambda pair: (-pair[0], pair[1].option_id))
         if len(scored) > 1 and self.rng.random() < agent.exploration_rate:
-            # Explore among the strongest novel moves, keeping a reproducible
-            # stochastic branch for the same seed.
+            # Shift-invariant window + Boltzmann sampling: safe even when all scores are negative.
             top_score = scored[0][0]
-            pool = [option for score, option in scored if score >= top_score * 0.85]
-            return self.rng.choice(pool)
+            bottom_score = scored[-1][0]
+            spread = max(1.0, top_score - bottom_score)
+            cutoff = top_score - 0.15 * spread
+            pool = [(score, option) for score, option in scored if score >= cutoff] or [scored[0]]
+            temperature = max(0.10, 0.25 * spread)
+            weights = [math.exp(min(0.0, (score - top_score) / temperature)) for score, _ in pool]
+            pick = self.rng.random() * sum(weights)
+            acc = 0.0
+            for weight, (_, option) in zip(weights, pool):
+                acc += weight
+                if pick <= acc:
+                    return option
+            return pool[-1][1]
         return scored[0][1]
 
     def evaluate(self, option: Option, goal: GoalSpec, fallback: Callable[..., Any]) -> Observation:
@@ -989,11 +1080,18 @@ class SwarmCoordinator:
     def move(self, agent_id: str, option: Option, reward: float = 0.0) -> None:
         agent = self.agents[agent_id]
         region = self._region(option.component_id)
+        relocated = agent.energy < 0.15 and (
+            option.component_id != agent.current_region or option.kind in {"boundary_probe", "bridge"}
+        )
         agent.current_region = region.region_id
         agent.current_node = option.option_id
         agent.path_history.append(option.option_id)
         agent.status = "moving"
-        agent.energy = max(0.0, agent.energy - option.cost)
+        if relocated:
+            agent.energy = 0.85
+            agent.metabolic_resets += 1
+        else:
+            agent.energy = max(0.0, agent.energy - 0.20 * min(option.cost, 2.0))
         agent.remember(option.title)
         region.visits += 1
         self.visit_density[option.option_id] = self.visit_density.get(option.option_id, 0) + 1
@@ -1002,13 +1100,44 @@ class SwarmCoordinator:
         self._emit("agent_moved", agent_id=agent_id, option_id=option.option_id, region_id=region.region_id)
 
     def deposit_pheromone(self, node_id: str, amount: float = 1.0) -> None:
-        self.pheromone[node_id] = self.pheromone.get(node_id, 0.0) + max(0.0, amount)
+        if amount <= 0.0:
+            return
+        self.pheromone[node_id] = min(
+            self.pheromone_max,
+            self.pheromone.get(node_id, 0.0) + max(0.0, amount),
+        )
+
+    def deposit_inhibition(self, node_id: str, amount: float = 1.0) -> None:
+        if amount <= 0.0:
+            return
+        self.inhibition[node_id] = min(
+            self.pheromone_max,
+            self.inhibition.get(node_id, 0.0) + max(0.0, amount),
+        )
+
+    def _backpropagate_pheromone(self, option: Option, amount: float, *, max_hops: int = 4, gamma: float = 0.60) -> None:
+        if amount <= 0.0:
+            return
+        self.region_pheromone[option.component_id] = min(
+            self.pheromone_max,
+            self.region_pheromone.get(option.component_id, 0.0) + 0.35 * amount,
+        )
+        cursor = option.parent_id
+        seen: set[str] = {option.option_id}
+        for hop in range(1, max_hops + 1):
+            if not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+            self.deposit_pheromone(cursor, (gamma ** hop) * amount)
+            parent_opt = self.ledger.options.get(cursor)
+            cursor = parent_opt.parent_id if parent_opt is not None else None
 
     def evaporate_pheromone(self) -> None:
-        for node_id in list(self.pheromone):
-            self.pheromone[node_id] *= self.pheromone_decay
-            if self.pheromone[node_id] < 1e-9:
-                del self.pheromone[node_id]
+        for mapping in (self.pheromone, self.inhibition, self.region_pheromone):
+            for key in list(mapping):
+                mapping[key] *= self.pheromone_decay
+                if mapping[key] < 1e-9:
+                    del mapping[key]
 
     def observe(self, agent_id: str, observation: Observation) -> List[DiscoveryProposal]:
         agent = self.agents[agent_id]
@@ -1016,9 +1145,17 @@ class SwarmCoordinator:
             agent.remember(fact)
         if observation.notes:
             agent.remember(observation.notes)
+        option = self.ledger.options.get(agent.current_node) if agent.current_node else None
         if agent.current_node:
             self.deposit_pheromone(agent.current_node, observation.evidence_strength)
-            option = self.ledger.options.get(agent.current_node)
+            if option is not None:
+                if observation.success and observation.evidence_strength > 0.0:
+                    self._backpropagate_pheromone(option, observation.evidence_strength)
+                elif not observation.success:
+                    penalty = max(0.25, 1.0 - 0.5 * observation.evidence_strength)
+                    self.deposit_inhibition(agent.current_node, penalty)
+                    if option.parent_id:
+                        self.deposit_inhibition(option.parent_id, 0.35 * penalty)
             if option is not None and option.kind == "boundary_probe" and observation.success:
                 region = self._region(agent.current_region)
                 region.known_boundary = min(
@@ -1032,6 +1169,15 @@ class SwarmCoordinator:
             proposal = self.submit_discovery(agent_id, discovery)
             proposals.append(proposal)
         agent.discoveries += len(proposals)
+        energy_gain = (0.50 * observation.evidence_strength if observation.success else 0.0) + (
+            0.25 if proposals else 0.0
+        )
+        if energy_gain > 0.0:
+            agent.energy = min(1.0, agent.energy + energy_gain)
+        elif agent.energy <= 0.05:
+            # Prevent permanent energy starvation on long fruitless corridors.
+            agent.energy = 0.85
+            agent.metabolic_resets += 1
         self._emit(
             "observation_shared",
             agent_id=agent_id,
@@ -1069,6 +1215,7 @@ class SwarmCoordinator:
                 supporting_agents=[agent_id],
                 goal_version=self.goal_version,
                 domain_version=self.domain_version,
+                support_strengths={agent_id: confidence},
             )
             self.proposals[proposal_id] = proposal
             self._emit(
@@ -1081,6 +1228,9 @@ class SwarmCoordinator:
         else:
             if agent_id not in proposal.supporting_agents:
                 proposal.supporting_agents.append(agent_id)
+            proposal.support_strengths[agent_id] = max(
+                proposal.support_strengths.get(agent_id, 0.0), confidence
+            )
             # Repeated submissions add support, but are not an evidence review.
             proposal.confidence = max(proposal.confidence, confidence)
             proposal.status = "reviewing"
@@ -1112,8 +1262,12 @@ class SwarmCoordinator:
         if not independent_refs:
             raise ValueError("proposal review requires evidence_refs independent of the proposal source")
         evidence_strength = min(1.0, max(0.0, float(evidence_strength)))
-        proposal.confidence = max(proposal.confidence, evidence_strength)
         if approve:
+            proposal.confidence = max(proposal.confidence, evidence_strength)
+            proposal.support_strengths[reviewer_id] = max(
+                proposal.support_strengths.get(reviewer_id, 0.0), evidence_strength
+            )
+            proposal.challenge_strengths.pop(reviewer_id, None)
             if reviewer_id not in proposal.supporting_agents:
                 proposal.supporting_agents.append(reviewer_id)
             if reviewer_id not in proposal.reviewed_agents:
@@ -1122,6 +1276,17 @@ class SwarmCoordinator:
                 item for item in proposal.challenging_agents if item != reviewer_id
             ]
         else:
+            # Challenging counter-evidence must never inflate positive proposal confidence.
+            proposal.challenge_strengths[reviewer_id] = max(
+                proposal.challenge_strengths.get(reviewer_id, 0.0), evidence_strength
+            )
+            proposal.support_strengths.pop(reviewer_id, None)
+            proposal.supporting_agents = [
+                item for item in proposal.supporting_agents if item != reviewer_id
+            ]
+            proposal.reviewed_agents = [
+                item for item in proposal.reviewed_agents if item != reviewer_id
+            ]
             if reviewer_id not in proposal.challenging_agents:
                 proposal.challenging_agents.append(reviewer_id)
         proposal.review_evidence_refs = sorted(set(proposal.review_evidence_refs) | set(independent_refs))
@@ -1160,13 +1325,28 @@ class SwarmCoordinator:
                        proposal_domain_version=proposal.domain_version,
                        current_domain_version=self.domain_version)
             return False
+        support_mass = (
+            sum(proposal.support_strengths.values())
+            if proposal.support_strengths
+            else proposal.confidence * proposal.support_count
+        )
+        challenge_mass = sum(proposal.challenge_strengths.values())
+        if proposal.challenge_count > 0 and (
+            proposal.challenge_count >= proposal.support_count
+            or (challenge_mass > 0.0 and challenge_mass >= support_mass)
+        ):
+            proposal.status = "challenged"
+            return False
         if proposal.support_count < self.min_support:
             return False
         if not proposal.reviewed_agents:
             return False
-        if proposal.confidence < self.consensus_threshold:
-            return False
-        if proposal.challenge_count >= proposal.support_count:
+        effective_confidence = (
+            proposal.confidence
+            if challenge_mass <= 0.0
+            else proposal.confidence * (support_mass / (support_mass + challenge_mass + 0.15))
+        )
+        if effective_confidence < self.consensus_threshold:
             return False
         committed = self._apply_proposal(proposal)
         if committed:
@@ -1483,6 +1663,8 @@ class SwarmCoordinator:
             "regions": {key: value.to_dict() for key, value in self.regions.items()},
             "agents": {key: value.to_dict() for key, value in self.agents.items()},
             "pheromone": dict(self.pheromone),
+            "inhibition": dict(self.inhibition),
+            "region_pheromone": dict(self.region_pheromone),
             "novelty": dict(self.novelty),
             "visit_density": dict(self.visit_density),
             "proposals": {key: value.to_dict() for key, value in self.proposals.items()},
@@ -1544,6 +1726,10 @@ class SwarmCoordinator:
                 agent.current_region = ledger.goal.root_component
             coordinator.register_agent(agent)
         coordinator.pheromone = {str(key): float(value) for key, value in raw.get("pheromone", {}).items()}
+        coordinator.inhibition = {str(key): float(value) for key, value in raw.get("inhibition", {}).items()}
+        coordinator.region_pheromone = {
+            str(key): float(value) for key, value in raw.get("region_pheromone", {}).items()
+        }
         coordinator.novelty = {str(key): float(value) for key, value in raw.get("novelty", {}).items()}
         coordinator.visit_density = {
             str(key): int(value) for key, value in raw.get("visit_density", {}).items()
@@ -1757,6 +1943,8 @@ class SwarmSearchEngine:
 
     def _ingest_observation_options(self, agent: AgentState, observation: Observation) -> None:
         for new_option in observation.new_options:
+            if new_option.parent_id is None and agent.current_node and new_option.option_id != agent.current_node:
+                new_option.parent_id = agent.current_node
             try:
                 if self.ledger.add_option(new_option):
                     self.coordinator.novelty[new_option.option_id] = 1.0

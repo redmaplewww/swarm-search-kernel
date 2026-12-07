@@ -169,7 +169,8 @@ class SearchMemory:
                        if proposal.get("status") == "committed"
                        and proposal.get("payload", {}).get("provider_id") == payload.get("provider_id")]
         comparison = {"scope": SearchMemory.scope(config), "direction": direction, "grammar": grammar,
-            "max_results": config.get("max_results", 8), "context_tokens": config.get("context_tokens", 4096)}
+            "max_results": config.get("max_results", 8), "context_tokens": config.get("context_tokens", 4096),
+            "response_contract": "ssk-v4.1"}
         if config.get("strategy") == "traversal":
             graph = (runtime or {}).get("traversal", {})
             node = graph.get("nodes", {}).get(payload.get("node_id"), {})
@@ -304,13 +305,29 @@ class SearchMemory:
         actions = store.actions()
         identities = runtime.get("memory_identities", {})
         replayed = runtime.get("memory_replays", {})
+        existing_attempts = {
+            row["action_id"]: row
+            for row in self.conn.execute(
+                "SELECT action_id, status, response_blob, result_hash, request_key FROM attempts WHERE run_id=?",
+                (run_id,),
+            )
+        }
+        existing_spaces = {
+            row["region_id"]: row["version"]
+            for row in self.conn.execute(
+                "SELECT region_id, version FROM spaces WHERE run_id=?",
+                (run_id,),
+            )
+        }
         responses = {}
         for action in actions:
             if action["status"] not in {"completed", "failed"} or action["kind"] == "evaluate":
                 continue
+            saved = existing_attempts.get(action["action_id"])
+            if (saved and saved["status"] == action["status"]
+                    and saved["response_blob"] and saved["result_hash"] == action["result_hash"]):
+                continue
             path = directory / "host_actions/responses" / f"{action['action_id']}.json"
-            saved = self.conn.execute("SELECT response_blob,result_hash FROM attempts WHERE run_id=? AND action_id=?",
-                                      (run_id, action["action_id"])).fetchone()
             if saved and saved["response_blob"] and saved["result_hash"] == action["result_hash"]:
                 responses[action["action_id"]] = (json.loads(self.receipt(saved["response_blob"])), saved["response_blob"])
                 continue
@@ -341,13 +358,16 @@ class SearchMemory:
                     (digest([run_id, relation]), run_id, scope_id, relation["kind"], relation["from"], relation["to"], encoded(relation)))
             graph = runtime.get("traversal", {})
             for node in graph.get("nodes", {}).values():
-                record_id = digest([run_id, "traversal", node["id"]])
                 version = node.get("visits", 0) + node.get("expansions", 0) + 1
+                region_key = "traversal:" + node["id"]
+                if existing_spaces.get(region_key) == version:
+                    continue
+                record_id = digest([run_id, "traversal", node["id"]])
                 self.conn.execute("INSERT INTO spaces VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
                     "version=excluded.version,label=excluded.label,data=excluded.data",
-                    (record_id, run_id, scope_id, "traversal:" + node["id"], version, node["title"], encoded(node)))
+                    (record_id, run_id, scope_id, region_key, version, node["title"], encoded(node)))
                 self._queue("search_space", node["title"], {"record_id": record_id, "scope_id": scope_id,
-                    "region_id": "traversal:" + node["id"], "label": node["title"], "version": version, "snapshot": encoded(node)})
+                    "region_id": region_key, "label": node["title"], "version": version, "snapshot": encoded(node)})
             for edge in graph.get("edges", []):
                 self.conn.execute("INSERT OR IGNORE INTO relations VALUES (?,?,?,?,?,?,?)",
                     (digest([run_id, "traversal", edge]), run_id, scope_id, edge["kind"], edge["from"], edge["to"], encoded(edge)))
@@ -358,6 +378,17 @@ class SearchMemory:
                 self.conn.execute("INSERT OR IGNORE INTO proposals VALUES (?,?,?,?,?,?)",
                     (digest([run_id, proposal]), run_id, scope_id, proposal["proposal_id"], proposal["status"], encoded(proposal)))
             for action in actions:
+                saved = existing_attempts.get(action["action_id"])
+                if saved and saved["status"] == action["status"]:
+                    if action["status"] in {"completed", "failed"} and (
+                        action["kind"] == "evaluate"
+                        or (saved["response_blob"] and saved["result_hash"] == action["result_hash"])
+                    ):
+                        continue
+                    if (action["status"] not in {"completed", "failed"}
+                            and action["action_id"] in identities
+                            and saved["request_key"] == identities[action["action_id"]].get("request_key")):
+                        continue
                 identity = identities.get(action["action_id"]) or self.identity(config, action, checkpoint["coordinator"], runtime)
                 response_file = directory / "host_actions/responses" / f"{action['action_id']}.json"
                 recorded_time = response_file.stat().st_mtime if response_file.is_file() else 0
@@ -442,7 +473,8 @@ class SearchMemory:
         if (not previous or previous["status"] not in {"completed", "failed"}) and action["status"] == "completed" and external and action["kind"] in {"search", "read"} and blob:
             attachments = self._attachments(response, directory, action["kind"], config.get("source_mode", "real"))
             # Access-blocked observations stay in history and can be retried.
-            blocked = response.get("review", {}).get("evidence_level") == "access_blocked"
+            blocked = (response.get("review", {}).get("access_state") == "blocked"
+                       or response.get("review", {}).get("evidence_level") == "access_blocked")
             if attachments is not None and not blocked:
                 self.conn.execute("INSERT OR REPLACE INTO cache VALUES (?,?,?,?,?)",
                     (identity["request_key"], attempt_id, blob, encoded(attachments), completed_at))

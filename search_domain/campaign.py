@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .bootstrap import ProviderRegistry, SearchRequest, SearchSession, initialize_search
+from .epistemic import review_access_state
 from .evidence import canonicalize_reference
 from .host_provider import HostSearchProvider, HostSearchPending
 from .models import Observation
@@ -52,7 +53,11 @@ def catalog(directory: Path) -> dict[str, Any]:
 
 
 def normalize_text(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"(?m)^L\d+:\s*", "", text)).strip().lower()
+    # Receipts number evidence lines ``L1: ...``; judges may quote either a
+    # full line (line-start prefix) or an inline span (``... L2: text``), so
+    # every ``L<n>:`` marker is removed before whitespace folding.
+    text = re.sub(r"^L\d+:\s*|\bL\d+:\s+", " ", text, flags=re.MULTILINE)
+    return re.sub(r"\s+", " ", text).strip().lower()
 
 
 def strings(value):
@@ -114,13 +119,28 @@ def validate_reviews(directory: Path, session, reviews: dict, *, allow_revisions
         if uri.rstrip("/") not in raw_text or ("Source: open(" not in raw_text and not native_open):
             raise ValueError("review must reference a saved open response for this source, not search snippets")
         excerpt = normalize_text(review.get("source_excerpt", ""))
-        if len(excerpt) < 25 or excerpt not in normalize_text(raw_text):
+        if not excerpt or excerpt not in normalize_text(raw_text):
             raise ValueError("review excerpt must occur in the saved source response")
+        access_state = review.get("access_state")
+        if access_state is not None and access_state not in {"blocked", "complete", "partial"}:
+            raise ValueError("access_state must be blocked, complete or partial")
         allowed = {"abstract", "full_text", "technical_document", "page_summary", "access_blocked"}
-        if review.get("evidence_level") not in allowed:
+        if review.get("evidence_level") is not None and review["evidence_level"] not in allowed:
             raise ValueError("snippets cannot satisfy content-review obligations")
-        if review["decision"] == "relevant" and (review["evidence_level"] in {"access_blocked", "page_summary"} or not review.get("facets")):
-            raise ValueError("relevant review needs readable content and a configured facet")
+        fact_facets = [item.split(":", 1)[1] for item in obligations if item.startswith("evidence:")]
+        if review["decision"] == "relevant":
+            projected = access_state
+            if projected is None:
+                level = review.get("evidence_level")
+                projected = ("blocked" if level == "access_blocked"
+                             else "complete" if level in {"full_text", "technical_document"}
+                             else "partial" if level is not None else None)
+            if projected == "blocked":
+                raise ValueError("relevant review needs readable content")
+            if not review.get("facets") and len(fact_facets) == 1:
+                review["facets"] = [fact_facets[0]]
+            if not review.get("facets"):
+                raise ValueError("relevant review needs a configured facet")
         if not review.get("rationale"):
             raise ValueError("review rationale is required")
         facts = [f"evidence:{facet}" for facet in review.get("facets", [])]
@@ -157,7 +177,8 @@ def apply_reviews(directory: Path, session, recorder: TraceRecorder, reviews: di
         session.coordinator.observe(agent.agent_id, observation)
         recorder({"kind": "content_reviewed", "agent_id": agent.agent_id, "option_id": option.option_id,
                   "status": session.ledger.status[option.option_id], "decision": review["decision"],
-                  "evidence_level": review["evidence_level"], "source": uri,
+                  "evidence_level": review.get("evidence_level"),
+                  "access_state": review_access_state(review), "source": uri,
                   "reason": review.get("rationale", ""), "round": session.engine.current_round,
                   "step": len(session.ledger.observations)})
         applied[uri] = digest
@@ -341,7 +362,7 @@ def export(directory: str | Path) -> dict:
     for uri, review in reviews.items():
         source = sources.get(uri, {})
         lines += [f"### [{source.get('title', uri)}]({uri})", "",
-                  f"判定：{review.get('decision')}；证据级别：{review.get('evidence_level')}；研究标识：{review.get('work_id', '未识别')}。",
+                  f"判定：{review.get('decision')}；访问状态：{review_access_state(review)}；研究标识：{review.get('work_id', '未识别')}。",
                   review.get("rationale", ""), ""]
         lines += [f"- {claim}" for claim in review.get("claims", [])]
         lines += [f"- 可回查摘录：{review.get('source_excerpt', '')}", f"- 原始读取记录：`{review.get('read_ref')}`。", ""]

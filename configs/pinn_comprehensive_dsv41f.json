@@ -1,0 +1,75 @@
+{
+  "mode": "active",
+  "strategy": "traversal",
+  "continuous_traversal": true,
+  "ai_search_decisions": true,
+  "source_mode": "real",
+  "goal": "Comprehensively map and verify the entire Physics-Informed Neural Networks (PINNs) research and engineering domain: foundational PDE forward/inverse formulations and variational/conservative/domain-decomposition forms; training pathologies, NTK/spectral bias theory, multi-task loss balancing, causal training, adaptive collocation sampling, and second-order/natural-gradient optimizers; modern architectures and operator-learning hybrids (gPINN, B-PINN, XPINN, FBPINN, PIKAN/KAN-PINN, PirateNet, PINO, physics-informed DeepONet/FNO); mathematical approximation, stability, and generalization error bounds including stiff/shock/multiscale failure modes; multi-physics scientific and industrial applications (fluids, solid mechanics/fracture, heat transfer/porous media, electromagnetics/plasma, biomedicine); and standardized benchmarks, critical FEM/numerical comparisons, and open-source software frameworks.",
+  "search_context": {
+    "scope": "Physics-Informed Neural Networks (PINNs) and closely coupled physics-informed operator/variational/hybrid PDE learning methods, covering foundations, optimization/training dynamics, architectures/operator hybrids, mathematical convergence/failure theory, multi-physics forward & inverse PDE applications, standardized benchmarks, critical numerical-solver comparisons, and open-source PINN software ecosystems. Exclude generic purely data-driven computer vision, NLP, or unrelated ML papers that do not incorporate governing physical laws, PDE/ODE residuals, variational energy principles, or boundary/initial constraints."
+  },
+  "agents": 8,
+  "tool_budget": 1000000,
+  "review_budget": 1000000,
+  "advance_seconds": 60,
+  "step_size": 1,
+  "density": 5,
+  "precision": 0.55,
+  "pheromone_strength": 1.0,
+  "evaporation": 0.08,
+  "max_pending": 8,
+  "context_tokens": 4000,
+  "routes": [
+    {
+      "id": "pinn-foundations",
+      "facet": "foundations",
+      "queries": [
+        "physics-informed neural networks Raissi Perdikaris Karniadakis nonlinear partial differential equations forward inverse",
+        "variational physics-informed neural networks VPINN hp-VPINN weak adversarial networks PDE",
+        "extended conservative finite basis physics-informed neural networks XPINN cPINN FBPINN domain decomposition"
+      ]
+    },
+    {
+      "id": "pinn-training-dynamics",
+      "facet": "optimization",
+      "queries": [
+        "physics-informed neural networks failure modes neural tangent kernel spectral bias loss balancing",
+        "causal training physics-informed neural networks self-adaptive weights residual-based attention collocation sampling",
+        "physics-informed neural networks L-BFGS second-order natural gradient Kronecker optimizer convergence"
+      ]
+    },
+    {
+      "id": "pinn-architectures-hybrids",
+      "facet": "architectures",
+      "queries": [
+        "gradient-enhanced Bayesian physics-informed neural networks gPINN B-PINN uncertainty quantification",
+        "Kolmogorov-Arnold physics-informed neural networks PIKAN PirateNet Fourier features architecture",
+        "physics-informed neural operator PINO physics-informed DeepONet FNO hybrid PDE learning"
+      ]
+    },
+    {
+      "id": "pinn-theory-error",
+      "facet": "theory",
+      "queries": [
+        "physics-informed neural networks generalization approximation error bounds stability convergence theory",
+        "physics-informed neural networks shock waves hyperbolic conservation laws stiff multiscale singular perturbation"
+      ]
+    },
+    {
+      "id": "pinn-multiphysics-apps",
+      "facet": "applications",
+      "queries": [
+        "hidden fluid mechanics Navier-Stokes physics-informed neural networks heat transfer porous media inverse",
+        "physics-informed neural networks computational solid mechanics elastoplasticity phase-field fracture electromagnetics"
+      ]
+    },
+    {
+      "id": "pinn-benchmarks-ecosystems",
+      "facet": "benchmarks",
+      "queries": [
+        "PINNacle PDEBench physics-informed neural networks benchmark finite element method comparison critique",
+        "DeepXDE PhysicsNeMo Modulus JAX-PI SciANN PINA open-source physics-informed neural networks library"
+      ]
+    }
+  ]
+}

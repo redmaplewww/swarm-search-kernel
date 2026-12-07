@@ -79,6 +79,14 @@ class DomainComponent:
             raise ValueError("component counters must be non-negative")
 
 
+_GENERIC_OPTION_TITLES = frozenset({
+    "readme", "readme.md", "readme.rst", "readme.txt", "index", "index.html",
+    "home", "homepage", "documentation", "docs", "abstract", "pdf", "full text",
+    "supplementary information", "supplementary material", "supporting information",
+    "untitled", "technical report", "403 forbidden", "access denied", "login", "sign in",
+})
+
+
 @dataclass
 class Option:
     option_id: str
@@ -111,7 +119,9 @@ class Option:
     @property
     def signature(self) -> str:
         normal = re.sub(r"\s+", " ", self.title.strip().lower())
-        return stable_id(
+        tokens = re.findall(r"[\w\u4e00-\u9fff]+", normal)
+        is_generic = normal in _GENERIC_OPTION_TITLES or (bool(self.evidence_refs) and len(tokens) < 2)
+        parts: list[Any] = [
             self.component_id,
             normal,
             canonical_json(self.vector),
@@ -119,7 +129,13 @@ class Option:
             tuple(sorted(self.actions)),
             self.kind,
             self.bridge_to,
-        )
+        ]
+        if is_generic and self.evidence_refs:
+            from .evidence import canonicalize_reference
+            parts.append(canonicalize_reference(self.evidence_refs[0]))
+        if self.grammar_version != 1:
+            parts.append(f"grammar:{self.grammar_version}")
+        return stable_id(*parts)
 
 
 @dataclass

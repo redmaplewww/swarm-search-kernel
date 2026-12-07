@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import shutil
 import time
 from collections import Counter
@@ -18,13 +19,21 @@ from .grammar import CapabilityDescriptor
 from .host_provider import HostSearchMailbox, HostSearchPending, HostSearchProvider
 from .models import Observation, Option
 from .memory import SearchMemory, memory_settings
+from .epistemic import (
+    SCORE_KEYS, STRUCTURAL_LINK_TYPES, count_distinct_non_function_tokens,
+    cosine_idf, is_structural_witness, normalize_link_type, outcome_blocked,
+    review_access_state, review_mechanism_exposed, structural_tokens,
+)
 from .swarm import SearchCursor, ExpansionStats
 from .telemetry import snapshot
+from .traversal import HORIZON_MIN_RELEVANCE, action_budget, harvest_state, query_identity
+from .zones import ALL_ZONES, FENCED_ZONES, HARVEST_ZONES, SEALED_ZONES
 
 
 KINDS = ("search", "read", "expand", "plan", "challenge", "review_proposal", "evaluate", "verify_bridge")
 PROPOSAL_KINDS = {"new_domain", "new_strategy_grammar", "new_dimension", "new_operator",
                   "new_candidate_provider", "new_evaluator", "new_bridge"}
+GOLDEN_ROLE_WEIGHTS = (("forager", 3), ("scout", 2), ("auditor", 2), ("bridge", 1))
 
 
 def write(path, value):
@@ -42,6 +51,40 @@ def observation_for(review, goal):
         notes=review["rationale"], evidence_refs=[review["url"]],
         obligation_evidence={fact: [review["url"]] for fact in facts},
         independent_group=review.get("work_id") or review["url"])
+
+
+def resolve_agent_roles(agent_count, configured_roles=None):
+    """Explicit role quotas win; otherwise the golden forager/scout/auditor/bridge ratio.
+
+    ``agents == 8`` must produce exactly ``3 forager + 2 scout + 2 auditor + 1
+    bridge``.  With ``agents >= 4`` every role gets at least one seat and the
+    remainder is apportioned by largest remainder over weights 3/8, 2/8, 2/8, 1/8.
+    Below four agents the leading roles are taken in golden order.
+    """
+    try:
+        count = int(agent_count)
+    except (TypeError, ValueError):
+        count = 0
+    if count <= 0:
+        return ()
+    configured = [str(role).strip() for role in (configured_roles or ()) if str(role).strip()]
+    if configured:
+        return tuple(configured[index % len(configured)] for index in range(count))
+    if count < len(GOLDEN_ROLE_WEIGHTS):
+        return tuple(role for role, _ in GOLDEN_ROLE_WEIGHTS[:count])
+    total_weight = sum(weight for _, weight in GOLDEN_ROLE_WEIGHTS)
+    remaining = count - len(GOLDEN_ROLE_WEIGHTS)
+    exact = {role: remaining * weight / total_weight for role, weight in GOLDEN_ROLE_WEIGHTS}
+    floors = {role: int(math.floor(value)) for role, value in exact.items()}
+    ranked = sorted(enumerate(GOLDEN_ROLE_WEIGHTS),
+                    key=lambda pair: (-(exact[pair[1][0]] - floors[pair[1][0]]), pair[0]))
+    for _, (role, _) in ranked[:remaining - sum(floors.values())]:
+        floors[role] += 1
+    counts = {role: 1 + floors[role] for role, _ in GOLDEN_ROLE_WEIGHTS}
+    roles = []
+    for role, _ in GOLDEN_ROLE_WEIGHTS:
+        roles.extend([role] * counts[role])
+    return tuple(roles)
 
 
 class ActiveWorkflow:
@@ -66,15 +109,21 @@ class ActiveWorkflow:
         previous = self.store.get("checkpoint")
         if previous:
             self._project_checkpoint(previous)
+            resume_overrides = {"request_budget": self.config.get("request_budget", 12)}
+            if "review_budget" in self.config:
+                resume_overrides["review_budget"] = self.config["review_budget"]
             self.session = SearchSession.resume(self.directory, registry=self.registry,
                 executor=lambda *args: Observation(False), event_sink=self.emit,
-                overrides={"request_budget": self.config.get("request_budget", 12)})
+                overrides=resume_overrides)
         else:
             request = SearchRequest(self.config["goal"],
                 obligations=tuple(dict.fromkeys(f"evidence:{route['facet']}" for route in self.config["routes"])),
                 provider_ids=tuple(route["id"] for route in self.config["routes"]),
                 checkpoint_dir=str(self.directory), expansion_only=False,
                 agent_count=self.config.get("agents", 6),
+                agent_roles=resolve_agent_roles(self.config.get("agents", 6),
+                                               self.config.get("agent_roles")),
+                review_budget=self.config.get("review_budget", 8),
                 request_budget=self.config.get("request_budget", 12),
                 metadata={"host_max_results": self.config.get("max_results", 8),
                           "host_max_context_tokens": self.config.get("context_tokens", 4096)})
@@ -89,6 +138,8 @@ class ActiveWorkflow:
         self.started = time.monotonic()
         self.memory_options = memory_settings(self.config, self.directory)
         self.memory = SearchMemory(self.memory_options["root"]) if self.memory_options else None
+        self._memory_run_id = self.memory.run_id(self.directory) if self.memory else None
+        self._identity_memo = {}
         self.memory_summary = None
         if not saved:
             with self.store.transaction():
@@ -110,15 +161,40 @@ class ActiveWorkflow:
             delivery = self.memory.sync_ukb()
             self.memory_summary = {**self.memory.status(), "ukb_sync": delivery}
 
-    def _memory_identity(self, action):
+    def _memory_identity(self, action, coordinator_dict=None):
         identities = self.state.setdefault("memory_identities", {})
         dispatched = self.mailbox._path("requests", action["action_id"]).is_file()
-        if action["action_id"] not in identities or not dispatched:
-            identities[action["action_id"]] = self.memory.identity(self.config, action, self.coordinator.to_dict(), self.state)
-        return identities[action["action_id"]]
+        if action["action_id"] in identities and dispatched:
+            return identities[action["action_id"]]
+        if coordinator_dict is None:
+            coordinator_dict = self.coordinator.to_dict()
+        memo_key = None
+        if self.traversal:
+            node_id = action["payload"].get("node_id")
+            node = (self.state.get("traversal", {}).get("nodes", {}) or {}).get(node_id, {})
+            memo_key = (
+                action["action_id"],
+                action["payload"].get("grammar_version", 1),
+                len(coordinator_dict.get("proposals", {})),
+                tuple(self.config.get(k) for k in (
+                    "step_size", "density", "precision", "pheromone_strength",
+                    "evaporation", "max_results", "context_tokens", "ai_search_decisions")),
+                (node.get("title"), node.get("query"), node.get("url"),
+                 node.get("depth"), node.get("branch")),
+            )
+            cached_id = self._identity_memo.get(memo_key)
+            if cached_id is not None:
+                identities[action["action_id"]] = cached_id
+                return cached_id
+        computed = self.memory.identity(self.config, action, coordinator_dict, self.state)
+        identities[action["action_id"]] = computed
+        if memo_key is not None:
+            self._identity_memo[memo_key] = computed
+        return computed
 
     def _memory_owner(self, action):
-        return f"{self.memory.run_id(self.directory)}/{action['action_id']}"
+        run_id = self._memory_run_id or self.memory.run_id(self.directory)
+        return f"{run_id}/{action['action_id']}"
 
     def _reuse_memory(self, action, cached):
         request = self.request(action)
@@ -131,8 +207,8 @@ class ActiveWorkflow:
         self.state.setdefault("memory_replays", {})[action["action_id"]] = response["memory_origin"]
         self.state.setdefault("memory_waiting", {}).pop(action["action_id"], None)
 
-    def _memory_ready(self, action):
-        identity = self._memory_identity(action)
+    def _memory_ready(self, action, coordinator_dict=None):
+        identity = self._memory_identity(action, coordinator_dict)
         cached = self.memory.lookup(identity["request_key"], self.memory_options["max_age_seconds"])
         if cached:
             self._reuse_memory(action, cached)
@@ -160,7 +236,12 @@ class ActiveWorkflow:
             return HostSearchProvider(SimpleNamespace(request=request), provider_id=payload["provider_id"])
 
         def evaluator_factory(grammar, payload):
-            allowed_levels = payload.get("evidence_levels", ["abstract", "full_text", "technical_document"])
+            allowed_states = payload.get("access_states")
+            if allowed_states is None:
+                levels = payload.get("evidence_levels", ["abstract", "full_text", "technical_document"])
+                allowed_states = ["blocked" if level == "access_blocked"
+                                  else "complete" if level in {"full_text", "technical_document"}
+                                  else "partial" for level in levels]
             terms = payload.get("required_terms", [])
             if not isinstance(terms, list) or any(not isinstance(term, str) for term in terms):
                 raise ValueError("evaluator required_terms must be strings")
@@ -172,7 +253,7 @@ class ActiveWorkflow:
                     return Observation(False, [], 0, "readable content is required")
                 base = observation_for(review, goal)
                 content = " ".join([review["rationale"], *review.get("claims", [])]).lower()
-                if review["evidence_level"] not in allowed_levels or any(term.lower() not in content for term in terms):
+                if review_access_state(review) not in allowed_states or any(term.lower() not in content for term in terms):
                     return Observation(False, [], 0, "declared evaluator requirements are not met",
                                        evidence_refs=[review["url"]])
                 return base
@@ -197,6 +278,8 @@ class ActiveWorkflow:
     def emit(self, event):
         # Initialization emits only after the session has been attached.
         if not hasattr(self, "session"):
+            return
+        if self.config.get("lightweight_events") and event.get("kind") != "workflow_checkpoint":
             return
         frame = snapshot(self.session.coordinator, self.session.ledger,
                          sources=self.state["sources"], reviews=self.state["reviews"])
@@ -235,7 +318,8 @@ class ActiveWorkflow:
                 "verify_bridge": self.config.get("review_budget", 8),
                 "expand": self.config.get("expansion_budget", 12)}
         if self.config.get("continuous_traversal"):
-            limits.update(search=None, read=None, expand=None)
+            limits.update(search=None, read=None, expand=None,
+                          verify_bridge=None, review_proposal=None)
         return limits
 
     def status(self):
@@ -245,7 +329,9 @@ class ActiveWorkflow:
             "tool_calls_used": self.state["tool_calls_used"],
             "tool_budget": self.config.get("tool_budget", 64), "tokens": self.state["tokens"],
             "queue": self.store.counts(), "paused": self.state["paused"],
-            "stop_reason": self.state["stop_reason"], "claims": list(self.state["claims"].values()),
+            "stop_reason": self.state["stop_reason"],
+            "finalized": self.state.get("finalized"),
+            "claims": list(self.state["claims"].values()),
             "relations": self.state["relations"][-200:], "effects": self.state["effects"],
             "incumbent": self.state.get("incumbent"), "challenger": self.state.get("challenger"),
             "imported_usage": self.state.get("imported_usage", {}),
@@ -269,6 +355,15 @@ class ActiveWorkflow:
             "max_tool_calls": 2 if action["kind"] == "challenge" else 1}
         if self.traversal:
             node = self.traversal.nodes[payload["node_id"]]
+            zone = node.get("zone", "core")
+            bridged_territory = zone == "bridged_domain"
+            territory = {}
+            if bridged_territory:
+                territory = (self.traversal.data.get("territories") or {}).get(node.get("territory_id")) or {}
+                request["bridged_territory"] = True
+                request["territory_id"] = node.get("territory_id")
+                request["territory_scope"] = self.traversal.territory_scope(territory)
+                request["bridge_hypothesis"] = node.get("bridge_hypothesis") or territory.get("bridge_hypothesis")
             if self.memory:
                 memory = self.memory.context(self.memory.scope(self.config))
                 request["search_memory"] = {"scope_id": memory["scope_id"],
@@ -286,15 +381,56 @@ class ActiveWorkflow:
                                     for edge in self.traversal.data["edges"] if edge["from"] == node["id"]]})
             request["known_neighbor_count"] = len(request["known_neighbors"])
             request["known_neighbors"] = request["known_neighbors"][-48:]
+            if action["kind"] == "verify_bridge":
+                request["bridge_scope"] = payload.get("bridge_scope") or "original"
+                request["horizon_root"] = payload.get("horizon_root")
+                request["bridge_hypothesis"] = payload.get("bridge_hypothesis")
+                request["core_candidates"] = payload.get("core_candidates")
+                request["core_evidence"] = payload.get("core_evidence")
+                request["horizon_evidence"] = payload.get("horizon_evidence")
+                link_contract = "|".join(STRUCTURAL_LINK_TYPES)
+                score_contract = "{" + ",".join(f"{key}(0..1)" for key in SCORE_KEYS) + "}"
+                if request["bridge_scope"] == "lateral":
+                    request["left_node_id"] = payload.get("left_node_id")
+                    request["right_node_id"] = payload.get("right_node_id")
+                    request["response_contract"] = (
+                        f"selected_core_index(0), verified(boolean), intrinsic_link_type({link_contract}), "
+                        f"scores{score_contract}, failure_mode(none|unsupported|refuted), refutation_span, "
+                        "rationale comparing both mechanisms, evidence_refs[left_url, right_url], "
+                        "read_refs[left_read_ref, right_read_ref]. "
+                        "This is a LATERAL cross-domain audit between two already-verified territories: connect them only "
+                        "when the two verbatim-read works share a genuine four-dimensional intrinsic link. If the overlap "
+                        "is merely topical, return verified=false with intrinsic_link_type=none.")
+                    return request
+                request["response_contract"] = (
+                    f"selected_core_index(1..{len(payload.get('core_candidates') or []) or 1}), "
+                    f"verified(boolean), intrinsic_link_type({link_contract}), scores{score_contract}, "
+                    "failure_mode(none|unsupported|refuted), refutation_span, "
+                    "rationale comparing both mechanisms, evidence_refs[selected_core_url, horizon_url], "
+                    "read_refs[selected_core_read_ref, horizon_read_ref]. Select exactly one supplied core candidate "
+                    "and verify a genuine four-dimensional intrinsic link with the quarantined external work.")
+                return request
             if action["kind"] == "expand":
                 request["response_contract"] = "rationale, neighbors[{title,query,relation,relevance(0..1)}], has_more(boolean), optional lessons[{condition,recommendation,rationale,attempt_ids,counterexamples,invalidation,confidence}]. Generate nearby unvisited topics from this point, excluding known neighbors."
+                if payload.get("expansion_mode") == "deanchored_leap":
+                    request["bridge_hypothesis"] = payload.get("bridge_hypothesis")
+                    request["forbidden_anchors"] = payload.get("forbidden_anchors")
+                    request["negative_bridges"] = payload.get("negative_bridges")
+                    request["response_contract"] = (
+                        "rationale, neighbors[{title,query,relation,relevance(0..1)}], has_more(boolean). "
+                        "This node is locally depleted: propose at most two external research topics from a genuinely "
+                        "different field whose structural mechanism could transfer to the current bottleneck. "
+                        "Every proposed query MUST NOT contain any forbidden_anchors term (case-insensitive substring) and "
+                        "must not repeat a negative_bridges query. Reuse no core-domain vocabulary.")
+                    return request
                 if payload.get("expansion_mode") == "outward":
                     request["known_queries"] = [value[0] for value in self.traversal.data["queries"].values()]
                     request["known_queries"] = [self.traversal.nodes[key].get("query", "") for key in request["known_queries"][-24:]]
                     request["response_contract"] = (
                         "rationale, neighbors[{title,query,relation,relevance(0..1),move{axis,from,to}}], has_more(boolean), optional lessons[]. "
-                        "Explore unvisited combinations of materials, mechanisms, microstructure or conditions within the ORIGINAL goal and configured research scope. "
-                        "State the connection in rationale and move. Preserve the original material and scale constraints in each query. "
+                        "Explore unvisited orthogonal axes of the ORIGINAL goal and configured scope: vary the object, "
+                        "mechanism, structure or operating conditions that the goal itself exposes. "
+                        "State the connection in rationale and move. Preserve the original constraints in each query. "
                         "Relevance measures adherence to the ORIGINAL goal and scope together with connection to the current point. Local detail is collected through reads. Exclude known queries and neighbors. "
                         "If no distinct connected move is available, return an empty neighbors list. A move is a host-proposed direction pending real search.")
                 if self.config.get("search_context", {}).get("scope"):
@@ -314,14 +450,14 @@ class ActiveWorkflow:
                 request["context"]["search_memory"] = self.memory.context(self.memory.scope(self.config))
         request["response_contract"] = {
             "search": "results[{title,url,snippet}], additional_queries[], next_token, raw_ref",
-            "read": "review{decision,evidence_level,facets,rationale,source_excerpt,read_ref,claims[],work_id}, links[{url,title,relation}], discoveries[]",
+            "read": "review{decision,mechanism_exposed,excerpt_id,facets,rationale,relevance,in_scope,scope_reason}, links[{url,title,relation}], discoveries[]",
             "plan": "rationale, queries[{query,provider_id,region_id}], proposals[{kind,title,region_id,payload,evidence_refs,confidence}], prioritize[{url,priority,reason}], lessons[{condition,recommendation,rationale,attempt_ids,counterexamples,invalidation,confidence}], exhausted_reason",
-            "challenge": "source{url,title}, review{decision,evidence_level,facets,rationale,source_excerpt,read_ref,work_id}, stance=support|oppose|inconclusive",
+            "challenge": "source{url,title}, review{decision,mechanism_exposed,excerpt_id,facets,rationale,in_scope,scope_reason}, stance=support|oppose|inconclusive",
             "review_proposal": "approve(boolean), rationale, evidence_refs[], read_refs[] with saved open evidence independent of proposal sources",
             "verify_bridge": "verified(boolean), rationale, evidence_refs[] with at least two reviewed independent works, read_refs[]"}[action["kind"]]
         if self.traversal and action["kind"] == "read":
             request["paper"] = self.traversal.data.get("papers", {}).get(request["node"].get("work_id"))
-            request["response_contract"] = "review{decision,evidence_level,facets,rationale,source_excerpt,read_ref,relevance(0..1),work_id}, links[{url,title,relation}], neighbors[{title,query,relation,relevance(0..1)}], optional lessons[{condition,recommendation,rationale,attempt_ids,counterexamples,invalidation,confidence}]. Extract nearby topics and relevant citations or links for outward traversal."
+            request["response_contract"] = "review{decision,mechanism_exposed,excerpt_id,facets,rationale,relevance(0..1),in_scope,scope_reason,work_id}, links[{url,title,relation}], neighbors[{title,query,relation,relevance(0..1)}], optional lessons[{condition,recommendation,rationale,attempt_ids,counterexamples,invalidation,confidence}]. Select one supplied excerpt window as evidence and state whether it exposes a concrete mechanism. Extract nearby topics and relevant citations or links for outward traversal."
             request["response_contract"] += " Relevance measures adherence to the original goal and configured scope together with connection to parent_node."
             if request["paper"]:
                 request["response_contract"] += " Reuse paper.work_id as the reviewed work_id."
@@ -342,11 +478,58 @@ class ActiveWorkflow:
             request["recent_query_feedback"] = self.state.get("query_feedback", [])[-4:]
             request["known_queries"] = [self.traversal.nodes[value[0]].get("executed_query",
                 self.traversal.nodes[value[0]].get("query", "")) for value in self.traversal.data["queries"].values()][-24:]
+        if self.traversal and bridged_territory:
+            request["response_contract"] += (
+                " This request belongs to an independent bridged TERRITORY: assess in_scope honestly against the "
+                "original search_context, but outside-scope candidates may stay selection 'read' (or review decision "
+                "'relevant') when their relevance to territory_scope is >= 0.40; never force them to 'exclude' or "
+                "'irrelevant'. Reading density is the full configured density and neighbors/links stay live inside "
+                "the territory.")
+        if self.traversal and action["kind"] == "search" and node.get("zone") == "speculative_horizon":
+            from .search_decisions import CONTRACT
+            from .traversal import extract_forbidden_anchors
+            request["horizon_probe"] = True
+            request["zero_hop3_escape"] = True
+            request["bridge_hypothesis"] = node.get("bridge_hypothesis")
+            request["forbidden_anchors"] = extract_forbidden_anchors(self.config)
+            request["response_contract"] = CONTRACT + (
+                " This request is a de-anchored HORIZON PROBE inside a quarantine sandbox: judge structural "
+                "relevance to the supplied bridge_hypothesis. External candidates outside the original domain may keep "
+                "selection 'read' with relevance >= 0.40 and in_scope false; do not force them to 'exclude'. "
+                "Select at most two works for reading. Never reintroduce forbidden_anchors vocabulary into executed_query. "
+                "Returned neighbors are frozen and will not be searched before dual-anchor verification.")
         return request
 
     def _eligible(self, host_available=False):
         eligible = []
         waiting = self.store.actions(("waiting_external",))
+        coord_dict = self.coordinator.to_dict() if self.memory else None
+        # Fast-path: when already-dispatched actions have responses on disk, advance()
+        # immediately narrows eligible down to answered responses anyway, so avoid
+        # scanning thousands of pending queue items on every settled response.
+        answered_waiting = []
+        for action in waiting:
+            response = self.mailbox._path("responses", action["action_id"])
+            if response.exists():
+                kind = action["kind"]
+                if self.memory and kind in {"search", "read"}:
+                    receipt = json.loads(response.read_text(encoding="utf-8"))
+                    origin = self.memory.recover_replay(
+                        receipt, self._memory_identity(action, coord_dict)["request_key"], self.directory)
+                    if origin:
+                        self.state.setdefault("memory_replays", {})[action["action_id"]] = origin
+                answered_waiting.append(action)
+        if answered_waiting:
+            return answered_waiting
+        scope_id = self.memory.scope(self.config) if self.memory else None
+        compare_cache = {}
+        limits = self.limits()
+        reserved_by_kind = Counter(item["kind"] for item in waiting)
+        reserved_calls = sum(2 if item["kind"] == "challenge" else 1 for item in waiting)
+        reserved_by_territory = (
+            Counter(self.traversal.action_territory(item) for item in waiting)
+            if self.traversal else Counter()
+        )
         for action in self.store.actions(("pending", "waiting_external", "deferred")):
             kind = action["kind"]
             used = self.state["usage"].get(kind, 0)
@@ -357,33 +540,55 @@ class ActiveWorkflow:
             if response.exists():
                 if self.memory and kind in {"search", "read"}:
                     receipt = json.loads(response.read_text(encoding="utf-8"))
-                    origin = self.memory.recover_replay(receipt, self._memory_identity(action)["request_key"], self.directory)
+                    origin = self.memory.recover_replay(
+                        receipt, self._memory_identity(action, coord_dict)["request_key"], self.directory)
                     if origin:
                         self.state.setdefault("memory_replays", {})[action["action_id"]] = origin
                 eligible.append(action)
                 continue
             if action["status"] == "waiting_external":
                 if self.memory and kind in {"search", "read"}:
-                    key = self._memory_identity(action)["request_key"]
+                    key = self._memory_identity(action, coord_dict)["request_key"]
                     self.memory.renew(key, self._memory_owner(action), self.memory_options["lease_seconds"])
                 if host_available:
                     eligible.append(action)
                 continue
             if self.memory and kind in {"search", "read"}:
-                ready = self._memory_ready(action)
+                ready = self._memory_ready(action, coord_dict)
                 if ready == "cached":
                     eligible.append(action)
                     continue
                 if ready == "waiting":
                     continue
-            reserved_kind = sum(item["kind"] == kind for item in waiting)
-            reserved_calls = sum(2 if item["kind"] == "challenge" else 1 for item in waiting)
-            limit = self.limits()[kind]
-            tool_limited = (not self.config.get("continuous_traversal") and
-                            self.state["tool_calls_used"] + reserved_calls + reserved > self.config.get("tool_budget", 64))
-            if (limit is not None and used + reserved_kind >= limit) or tool_limited:
-                self.store.update(action["action_id"], "deferred")
-                continue
+            territory_id = None
+            if self.traversal:
+                territory_id = self.traversal.action_territory(action)
+            if territory_id:
+                record = (self.traversal.data.get("territories") or {}).get(territory_id)
+                if record is not None:
+                    mode = record.get("mode", "autonomous")
+                    if mode == "reference_only":
+                        # A reference-only territory never runs new work; any
+                        # stray action is superseded instead of resurrecting it.
+                        self.store.update(action["action_id"], "superseded")
+                        continue
+                    reserved_in_territory = reserved_by_territory[territory_id]
+                    if (record.get("status") == "budget_exhausted"
+                            or int(record.get("actions_used") or 0) + reserved_in_territory
+                            >= action_budget(record)):
+                        record["status"] = "budget_exhausted"
+                        self.store.update(action["action_id"], "deferred")
+                        continue
+                # An independent territory is gated by its own ledger only: the
+                # core action counters and the shared tool budget never freeze it.
+            else:
+                reserved_kind = reserved_by_kind[kind]
+                limit = limits[kind]
+                tool_limited = (not self.config.get("continuous_traversal") and
+                                self.state["tool_calls_used"] + reserved_calls + reserved > self.config.get("tool_budget", 64))
+                if (limit is not None and used + reserved_kind >= limit) or tool_limited:
+                    self.store.update(action["action_id"], "deferred")
+                    continue
             if kind == "read" and not self.traversal:
                 from .campaign import review_option
                 option = review_option(self.directory, self.session, action["payload"]["url"])
@@ -391,8 +596,12 @@ class ActiveWorkflow:
                     agent = next(iter(self.coordinator.agents.values()))
                     action["priority"] += self.coordinator._score(agent, option)
             if self.memory and kind == "search":
-                identity = self._memory_identity(action)
-                comparisons = self.memory.compare(self.memory.scope(self.config), identity["comparison_key"])
+                identity = self._memory_identity(action, coord_dict)
+                ckey = identity["comparison_key"]
+                comparisons = compare_cache.get(ckey)
+                if comparisons is None:
+                    comparisons = self.memory.compare(scope_id, ckey)
+                    compare_cache[ckey] = comparisons
                 feedback = next((item for item in comparisons
                     if item["strategy_id"] == identity["strategy_id"] and item["strategy_version"] == identity["strategy_version"]), None)
                 if feedback:
@@ -403,13 +612,43 @@ class ActiveWorkflow:
             eligible.append(action)
         return eligible
 
+    def _host_pending_available(self, unanswered=None):
+        """Core ``max_pending`` plus every active territory's own concurrency quota."""
+        if unanswered is None:
+            unanswered = [item for item in self.store.actions(("waiting_external",))
+                          if not self.mailbox._path("responses", item["action_id"]).exists()]
+        max_pending = int(self.config.get("max_pending", 4))
+        if not self.traversal:
+            return len(unanswered) < max_pending
+        core = [action for action in unanswered if not self.traversal.action_territory(action)]
+        if len(core) < max_pending:
+            return True
+        waiting_by_territory = Counter(self.traversal.action_territory(action)
+                                       for action in unanswered
+                                       if self.traversal.action_territory(action))
+        for territory_id, record in (self.traversal.data.get("territories") or {}).items():
+            if record.get("status") != "active":
+                continue
+            quota = len(record.get("agents") or [])
+            if waiting_by_territory[territory_id] < quota:
+                return True
+        return False
+
     def advance(self, host=None, *, export=True):
+        if self.state.get("finalized"):
+            return self.export() if export else {"stop_reason": self.state.get("stop_reason")}
         if self.config.get("continuous_traversal") and self.state.get("boundary", {}).get("audit"):
             return self.export() if export else {"stop_reason": "boundary_yield_verified"}
-        self.started = time.monotonic()
         self._sync_memory()
+        self.started = time.monotonic()
         with self.store.transaction():
+            if self.traversal:
+                # Idempotent seam for resumed step-N checkpoints: rebuild
+                # territories/sub-agents and settle dangling empty pods before
+                # any new dispatch decision is made.
+                self.traversal.reconcile_resumed_state()
             self.emit({"kind": "workflow_resumed", "reason": "durable tasks and cumulative budgets restored"})
+            self.commit()
         while not self.state["paused"]:
             if time.monotonic() - self.started >= self.config.get("advance_seconds", 30):
                 self.state["stop_reason"] = "time_slice_exhausted"
@@ -506,7 +745,7 @@ class ActiveWorkflow:
                         self.commit()
                     unanswered = [item for item in self.store.actions(("waiting_external",))
                         if not self.mailbox._path("responses", item["action_id"]).exists()]
-                    if len(unanswered) >= self.config.get("max_pending", 4):
+                    if not self._host_pending_available(unanswered):
                         self.state["stop_reason"] = "host_actions_pending"
                         break
                     continue
@@ -527,6 +766,12 @@ class ActiveWorkflow:
                     if self.traversal:
                         self.traversal.finish(action)
                     self.store.completed(action, response)
+                    if self.traversal and action["kind"] == "read":
+                        self._sweep_unverified_pods()
+                    if self.traversal and self.config.get("continuous_traversal"):
+                        # Bridge cadence is measured in completed actions, so it
+                        # must be checked on the live queue, not only by refine().
+                        self.traversal._bridge_cadence_leap()
                     if self.memory:
                         self.state.setdefault("memory_completed_at", {})[action["action_id"]] = time.time()
                     self.emit({"kind": "action_completed", "action_id": action["action_id"],
@@ -541,13 +786,20 @@ class ActiveWorkflow:
                     self.store.update(action["action_id"], "failed", result=response, error=str(exc))
                     if self.traversal:
                         self.traversal.finish(action, failed=True)
+                        node = self.traversal.nodes.get(action["payload"].get("node_id"))
+                        if node and node.get("zone") == "speculative_horizon":
+                            # A rejected/failed probe must not leave a zombie pod.
+                            self._settle_empty_horizon_pod(
+                                node.get("horizon_root") or node["id"],
+                                exclude_action=action["action_id"])
                     self.emit({"kind": "action_failed", "action_id": action["action_id"],
                                "action_type": action["kind"], "reason": str(exc)})
                     self.commit()
                 if self.memory and action["action_id"] in self.state.get("memory_replays", {}):
                     key = self._memory_identity(action)["request_key"]
                     self.memory.conn.execute("DELETE FROM cache WHERE request_key=?", (key,))
-            self._sync_memory()
+            if host is not None:
+                self._sync_memory()
         with self.store.transaction():
             if self.state["paused"]:
                 self.state["stop_reason"] = "paused_by_user"
@@ -559,9 +811,12 @@ class ActiveWorkflow:
     def _restore_memory(self):
         self.state = self.store.get("runtime")
         self._project_checkpoint(self.store.get("checkpoint"))
+        resume_overrides = {"request_budget": self.config.get("request_budget", 12)}
+        if "review_budget" in self.config:
+            resume_overrides["review_budget"] = self.config["review_budget"]
         self.session = SearchSession.resume(self.directory, registry=self.registry,
             executor=lambda *args: Observation(False), event_sink=self.emit,
-            overrides={"request_budget": self.config.get("request_budget", 12)})
+            overrides=resume_overrides)
         self.coordinator, self.ledger = self.session.coordinator, self.session.ledger
         if self.traversal:
             from .traversal import Traversal
@@ -574,6 +829,12 @@ class ActiveWorkflow:
             self.state["usage"][kind] = self.state["usage"].get(kind, 0) + 1
         self.state["actions_used"] += 1
         self.state["epoch_actions"] += 1
+        if self.traversal:
+            territory_id = self.traversal.action_territory(action)
+            if territory_id:
+                territory = (self.traversal.data.get("territories") or {}).get(territory_id)
+                if territory is not None:
+                    territory["actions_used"] = int(territory.get("actions_used") or 0) + 1
         usage = response.get("usage", {})
         calls = usage.get("tool_calls", 2 if kind == "challenge" else 1)
         if type(calls) is not int or calls < 0:
@@ -623,16 +884,36 @@ class ActiveWorkflow:
     def _search_result(self, action, response):
         considered_count = len(response["results"])
         assessment = None
-        search_depth = self.traversal.nodes[action["payload"]["node_id"]]["depth"] if self.traversal else None
+        traversal_node = self.traversal.nodes[action["payload"]["node_id"]] if self.traversal else None
+        zone = traversal_node.get("zone", "core") if traversal_node else "core"
+        horizon_root = traversal_node.get("horizon_root") if zone in FENCED_ZONES else None
+        bridged_territory = zone == "bridged_domain"
+        search_depth = traversal_node["depth"] if traversal_node else None
         known_ids = set(self.traversal.data.get("papers", {})) if self.config.get("continuous_traversal") else set()
         known_work_count = len(self.traversal.data.get("papers", {})) if self.traversal else 0
+        known_keys = set()
+        if self.traversal:
+            for paper in self.traversal.data.get("papers", {}).values():
+                known_keys.update(filter(None, [paper.get("work_id"), *(paper.get("urls") or [])]))
+            known_keys.update(node.get("url") for node in self.traversal.nodes.values()
+                              if node["kind"] == "source" and node.get("url"))
         if self.traversal and action["payload"].get("search_decision_version") == 1:
-            from .search_decisions import apply_search_decision
-            assessment = apply_search_decision(self, action, response)
+            if horizon_root:
+                from .search_decisions import apply_horizon_search_decision
+                assessment = apply_horizon_search_decision(self, action, response)
+            elif bridged_territory:
+                from .search_decisions import apply_bridged_search_decision
+                assessment = apply_bridged_search_decision(self, action, response)
+            else:
+                from .search_decisions import apply_search_decision
+                assessment = apply_search_decision(self, action, response)
         if self.traversal and (self.config.get("search_context", {}).get("scope") or assessment):
-            if response.get("additional_queries"):
+            if response.get("additional_queries") and not (horizon_root or bridged_territory):
                 raise ValueError("scoped queries must use neighbors with in_scope assessments")
-            response = {**response, "results": [row for row in response["results"] if self.traversal.allows(row)]}
+            if not (horizon_root or bridged_territory):
+                # A territory is its own research space: honest out-of-scope rows
+                # are admitted by its structural-relevance floor, not the core scope.
+                response = {**response, "results": [row for row in response["results"] if self.traversal.allows(row)]}
         scope_count = len(response["results"])
         if assessment:
             response = {**response, "results": [row for row in response["results"] if row["selection"] != "exclude"]}
@@ -685,21 +966,38 @@ class ActiveWorkflow:
             if provider.provider_id not in source["providers"]:
                 source["providers"].append(provider.provider_id)
         if self.traversal:
-            for row in response["results"]:
-                if urlsplit(str(row.get("url", ""))).scheme in {"http", "https"}:
-                    self.traversal.source(row["url"], row.get("title") or row["url"], action["action_id"],
-                        relevance=row.get("relevance"), selection=row.get("selection", "read"))
-            self.traversal.expand(payload["node_id"], action["action_id"])
-            self.traversal.neighbors(action, response)
+            with self.traversal.batch_mutation():
+                if horizon_root:
+                    self.traversal.horizon_sources(action, response, horizon_root)
+                else:
+                    for row in response["results"]:
+                        if urlsplit(str(row.get("url", ""))).scheme in {"http", "https"}:
+                            self.traversal.source(row["url"], row.get("title") or row["url"], action["action_id"],
+                                relevance=row.get("relevance"), selection=row.get("selection", "read"))
+                if horizon_root:
+                    # Every derived candidate is frozen: no third hop may be dispatched.
+                    self.traversal.freeze_horizon(horizon_root, neighbors=response.get("neighbors") or [],
+                                                  queries=list(response.get("additional_queries") or []))
+                else:
+                    self.traversal.expand(payload["node_id"], action["action_id"])
+                    self.traversal.neighbors(action, response)
         else:
             for option in batch.options:
                 uri = option.evidence_refs[0]
                 self.store.enqueue("read", {"url": uri, "option_id": option.option_id,
                     "region_id": option.component_id, "parent": action["action_id"]},
                     priority=option.expected_gain, identity=[uri, "initial-content"])
-        for query in response.get("additional_queries", []):
-            self.search(query, provider.provider_id, payload["region_id"], parent=action["action_id"])
+        if horizon_root:
+            # Host-proposed extra queries are new topics: they can only be a third
+            # hop and therefore stay frozen until the bridge is verified.
+            self.traversal.freeze_horizon(horizon_root,
+                                          queries=list(response.get("additional_queries") or []))
+        else:
+            for query in response.get("additional_queries", []):
+                self.search(query, provider.provider_id, payload["region_id"], parent=action["action_id"])
         if response.get("next_token"):
+            # Pagination of the same query keeps the current hop; the read quota
+            # still bounds the pod's second hop.
             self.search(payload["query"], provider.provider_id, payload["region_id"],
                         parent=action["action_id"], continuation=response["next_token"])
         self.state.setdefault("query_feedback", []).append({"action_id": action["action_id"],
@@ -725,7 +1023,19 @@ class ActiveWorkflow:
             useful = {row["work_id"] for row in response["results"]
                       if row.get("work_id") and row.get("relevance", 0) >= self.config.get("precision", .5)
                       and row["work_id"] not in known_ids}
+            if useful:
+                self.traversal.deposit_reward(payload["node_id"], min(1.5, 0.35 * len(useful)))
             record_search(self, action, self.state["query_feedback"][-1], useful)
+        if self.traversal and zone in HARVEST_ZONES:
+            rows = response["results"]
+            def row_key(row):
+                return str(row.get("work_id") or canonicalize_reference(str(row.get("url") or "")))
+            duplicate_or_known = sum(1 for row in rows if row_key(row) in known_keys)
+            novel_selected = len({row_key(row) for row in rows
+                                  if row.get("selection", "read") == "read" and row_key(row) not in known_keys})
+            self.traversal.record_branch_yield(action, total_results=max(len(rows), considered_count),
+                                               duplicate_or_known=duplicate_or_known,
+                                               novel_selected=novel_selected)
         self.state["query_feedback"] = self.state["query_feedback"][-24:]
         proposal_id = payload.get("proposal_id")
         if proposal_id in self.state["effects"]:
@@ -741,6 +1051,12 @@ class ActiveWorkflow:
             self.emit({"kind": "capability_effect_checked", "proposal_id": proposal_id, **effect})
         self.emit({"kind": "candidates_ingested", "provider_id": provider.provider_id,
                    "query": payload["query"], "option_ids": [option.option_id for option in batch.options]})
+        if self.traversal and traversal_node and traversal_node.get("zone") == "speculative_horizon":
+            # REQ-01: a completed first hop that produced zero readable external
+            # sources gets one bounded in-pod retry, otherwise the pod is sealed.
+            self._settle_empty_horizon_pod(
+                traversal_node.get("horizon_root") or traversal_node["id"],
+                exclude_action=action["action_id"])
 
     def _validated_review(self, uri, review):
         from .campaign import validate_reviews
@@ -755,11 +1071,32 @@ class ActiveWorkflow:
         uri = canonicalize_reference(action["payload"]["url"])
         review = self._validated_review(uri, response["review"])
         paper = self.traversal.paper_for_url(uri) if self.traversal else None
+        traversal_node = self.traversal.nodes[action["payload"]["node_id"]] if self.traversal else None
+        zone = traversal_node.get("zone", "core") if traversal_node else "core"
+        horizon_root = traversal_node.get("horizon_root") if zone in FENCED_ZONES else None
+        bridged_territory = zone == "bridged_domain"
+        territory_id = traversal_node.get("territory_id") if bridged_territory else None
         dispatched = json.loads(self.mailbox._path("requests", action["action_id"]).read_text(encoding="utf-8"))
         expected_paper = dispatched.get("paper")
         if expected_paper and review.get("work_id") != expected_paper["work_id"]:
             raise ValueError("reading work_id must reuse the declared paper identity")
-        in_scope = self.traversal.allows(review) if self.traversal else True
+        if horizon_root:
+            # Sandbox reads are exempt from the narrow core scope: an external
+            # work may stay 'relevant' as a bridge hypothesis witness.
+            in_scope = True
+        elif bridged_territory:
+            # A verified territory is its own research space.  The AI may answer
+            # ``in_scope=false`` relative to the original narrow scope, but the
+            # work stays relevant when its territory relevance clears the floor.
+            declared_scope = self.traversal.allows(review) if self.traversal else True
+            relevance = review.get("relevance", 1 if review["decision"] == "relevant" else 0)
+            if review["decision"] != "irrelevant" and not declared_scope:
+                if type(relevance) not in {int, float} or relevance < HORIZON_MIN_RELEVANCE:
+                    raise ValueError(
+                        "out-of-scope territory content requires relevance >= 0.40 to stay relevant")
+            in_scope = True
+        else:
+            in_scope = self.traversal.allows(review) if self.traversal else True
         if not in_scope and review["decision"] != "irrelevant":
             raise ValueError("out-of-scope content must be marked irrelevant")
         from .campaign import review_option
@@ -779,14 +1116,22 @@ class ActiveWorkflow:
         self._replace_observation(option, observed, agent.agent_id)
         self.coordinator.observe(agent.agent_id, observed)
         previous = self.state["reviews"].get(uri)
-        if self.config.get("continuous_traversal") and review["decision"] == "relevant" and not any(
+        if (self.config.get("continuous_traversal") and review["decision"] == "relevant"
+                and zone in HARVEST_ZONES and not any(
                 self.state["reviews"].get(key, {}).get("decision") == "relevant"
-                for key in (paper["urls"] if paper else [uri])):
+                for key in (paper["urls"] if paper else [uri]))):
             from .traversal_boundary import record_evidence
-            record_evidence(self)
+            record_evidence(
+                self,
+                node_id=action["payload"].get("node_id") if self.traversal else None,
+                work_id=review.get("work_id") or uri,
+            )
         if previous:
             self.state["review_history"].append(previous)
         review["evaluation_status"] = self.ledger.status[option.option_id]
+        if self.traversal:
+            # Immutable node pointer: the review never owns a mutable zone copy.
+            review["node_id"] = action["payload"]["node_id"]
         self.state["reviews"][uri] = review
         if self.traversal:
             relevance = review.get("relevance", 1 if review["decision"] == "relevant" else 0)
@@ -794,27 +1139,46 @@ class ActiveWorkflow:
                 raise ValueError("read relevance must be between 0 and 1")
             node = self.traversal.nodes[action["payload"]["node_id"]]
             node["relevance"] = relevance if in_scope else 0
-            node["blocked"] = review["evidence_level"] in {"access_blocked", "page_summary"}
+            node["blocked"] = review_access_state(review) == "blocked"
+            if in_scope and review["decision"] == "relevant":
+                self.traversal.deposit_reward(node["id"], max(0.25, float(relevance)))
+            elif review["decision"] == "irrelevant" or node["blocked"]:
+                node["pheromone"] = self.traversal.local_trail(node) + 0.5
+                node["marked_at"] = self.traversal.data["tick"]
             if paper:
                 self.traversal.suppress_paper_tasks(paper)
         else:
             self._update_claims(uri, review if observed.success else {**review, "decision": "uncertain"})
-        for link in response.get("links", []):
-            if self.traversal and (not in_scope or not self.traversal.allows(link)):
-                continue
-            self._link(uri, link, action["action_id"], option.component_id)
-        if self.traversal:
-            if in_scope:
-                self.traversal.neighbors(action, response)
+        if self.traversal and zone in FENCED_ZONES:
+            # Second-hop endpoint: every citation and neighbour is frozen; no
+            # third-hop action may ever be dispatched before verification.
+            self.traversal.freeze_horizon(
+                horizon_root or action["payload"]["node_id"],
+                neighbors=response.get("neighbors") or [],
+                links=response.get("links") or [],
+                queries=list(response.get("additional_queries") or []))
         else:
-            for discovery in response.get("discoveries", []):
-                self._propose(discovery, parent=action["action_id"])
-        if response.get("additional_queries"):
-            if self.traversal and self.config.get("search_context", {}).get("scope"):
-                raise ValueError("scoped queries must use neighbors with in_scope assessments")
-            provider_id = self.config["routes"][0]["id"]
-            for query in response["additional_queries"]:
-                self.search(query, provider_id, option.component_id, parent=action["action_id"])
+            for link in response.get("links", []):
+                if self.traversal and (not in_scope or not self.traversal.admits(traversal_node, link)):
+                    continue
+                self._link(uri, link, action["action_id"], option.component_id)
+            if self.traversal:
+                self.traversal.neighbors(action, response)
+            else:
+                for discovery in response.get("discoveries", []):
+                    self._propose(discovery, parent=action["action_id"])
+            if response.get("additional_queries"):
+                if self.traversal and self.config.get("search_context", {}).get("scope"):
+                    raise ValueError("scoped queries must use neighbors with in_scope assessments")
+                provider_id = self.config["routes"][0]["id"]
+                for query in response["additional_queries"]:
+                    self.search(query, provider_id, option.component_id, parent=action["action_id"])
+        if horizon_root:
+            self._maybe_queue_bridge(horizon_root)
+        elif bridged_territory and territory_id and review.get("decision") == "relevant":
+            # REQ-05 stage one: a fresh territory reading may open a lateral
+            # candidate audit with another established domain.
+            self._screen_lateral_candidates(territory_id)
         self.emit({"kind": "content_reviewed", "source": uri, "decision": review["decision"],
                    "option_id": option.option_id, "reason": review["rationale"]})
 
@@ -870,8 +1234,11 @@ class ActiveWorkflow:
         if relation not in self.state["relations"]:
             self.state["relations"].append(relation)
         if uri not in self.state["sources"]:
+            from .campaign import review_option
+            parent_opt = review_option(self.directory, self.session, source)
             option = Option("web-" + hashlib.sha1(uri.encode()).hexdigest()[:20], region_id,
-                            link.get("title") or uri, actions=["read", "extract", "verify"], evidence_refs=[uri])
+                            link.get("title") or uri, parent_id=parent_opt.option_id if parent_opt else None,
+                            actions=["read", "extract", "verify"], evidence_refs=[uri])
             if not self.ledger.add_option(option):
                 existing = self.ledger.options.get(self.ledger.signatures.get(option.signature))
                 if existing and uri not in existing.evidence_refs:
@@ -1014,14 +1381,483 @@ class ActiveWorkflow:
                    **effect, "previous_status": previous, "status": review["evaluation_status"],
                    "effect_status": effect["status"]})
 
-    def _verify_bridge(self, action, response):
+    # ---- Horizon sandbox lifecycle: quarantine -> bridged / falsified ----
+
+    def _agent_by_role(self, role):
+        return next((agent for agent in self.coordinator.agents.values() if agent.role == role), None)
+
+    def _independent_agent(self, exclude_id=None):
+        agents = [agent for agent in self.coordinator.agents.values() if agent.agent_id != exclude_id]
+        return next((agent for agent in agents if agent.role == "auditor"), agents[0] if agents else None)
+
+    def _register_region_direct(self, region_id, label, root_component):
+        """Structural fallback so the associated domain always exists for real."""
+        from .models import DomainComponent
+        from .swarm import DomainRegion
+        coordinator = self.coordinator
+        if region_id not in self.ledger.components:
+            self.ledger.add_component(DomainComponent(region_id, label, bounded=False,
+                metadata={"bridge_origin": "horizon_sandbox"}))
+        coordinator.regions[root_component].add_neighbor(region_id)
+        coordinator.regions[region_id] = DomainRegion(
+            region_id=region_id, label=label, parent_id=root_component,
+            neighbors=[root_component], unknown_boundary=1.0, confidence=.92)
+        for provider_id in list(coordinator.region_providers.get(root_component, [])):
+            if provider_id in coordinator.providers:
+                coordinator.attach_provider(region_id, provider_id)
+        coordinator.domain_version += 1
+        coordinator.domain_history.append({"version": coordinator.domain_version,
+            "regions": {key: value.to_dict() for key, value in coordinator.regions.items()}})
+
+    def _register_bridge_structures(self, region_id, label, option_id, evidence_refs):
+        """Register the candidate external domain and bridge option in the real swarm."""
+        coordinator = self.coordinator
+        root_component = self.ledger.goal.root_component
+        references = list(dict.fromkeys(evidence_refs))
+        core_ref, horizon_ref = references[0], references[-1]
+        proposer = self._agent_by_role("bridge") or next(iter(coordinator.agents.values()))
+        reviewer = self._independent_agent(proposer.agent_id)
+        if region_id not in coordinator.regions:
+            proposal = coordinator.submit_discovery(proposer.agent_id, {
+                "kind": "new_domain", "title": label, "confidence": .92,
+                "region_id": root_component, "evidence_refs": [core_ref],
+                "payload": {"component_id": region_id, "label": label}})
+            if reviewer is not None:
+                try:
+                    coordinator.review_proposal(proposal.proposal_id, reviewer.agent_id, approve=True,
+                        evidence_strength=.92, note="cross-domain bridge hypothesis registered",
+                        evidence_refs=[horizon_ref])
+                except ValueError:
+                    pass
+        if region_id not in coordinator.regions:
+            self._register_region_direct(region_id, label, root_component)
+        bridge = coordinator.submit_discovery(proposer.agent_id, {
+            "kind": "new_bridge", "title": f"bridge {root_component} -> {region_id}",
+            "confidence": .92, "region_id": root_component, "evidence_refs": [core_ref],
+            "payload": {"left": root_component, "right": region_id, "option_id": option_id}})
+        if reviewer is not None:
+            try:
+                coordinator.review_proposal(bridge.proposal_id, reviewer.agent_id, approve=True,
+                    evidence_strength=.92, note="dual-anchor bridge verification pending",
+                    evidence_refs=[horizon_ref])
+            except ValueError:
+                pass
+        if option_id not in self.ledger.options:
+            self.ledger.add_option(Option(option_id=option_id, component_id=root_component,
+                title=f"verify bridge {root_component} -> {region_id}", bridge_to=region_id,
+                kind="bridge", evidence_refs=references, expected_gain=1.0, uncertainty=.8))
+            coordinator.novelty[option_id] = 1.0
+        return bridge
+
+    def _transition_pod_state(self, horizon_root, target_zone):
+        """Supersede open pod work and move every non-harvest pod node to a zone."""
+        traversal = self.traversal
+        pod = traversal.horizon_pod(horizon_root)
+        members = {node["id"]: node for node in pod}
+        harvest = {node_id for node_id, node in members.items()
+                   if node.get("zone") in HARVEST_ZONES}
+        for action in self.store.actions(("pending", "deferred", "waiting_external")):
+            node_id = action["payload"].get("node_id")
+            if node_id in members and node_id not in harvest:
+                self.store.update(action["action_id"], "superseded")
+        for node_id, node in members.items():
+            if node_id in harvest:
+                continue
+            node["zone"] = target_zone
+            if target_zone in SEALED_ZONES:
+                node["horizon_ttl"] = 0
+        return [node_id for node_id in members if node_id not in harvest]
+
+    def _seal_horizon_pod(self, horizon_root, *, reason, rationale="", link_type="none",
+                          target_zone="unmatched_horizon"):
+        """Negative closure: seal the pod and append append-only negative memory."""
+        traversal = self.traversal
+        root = traversal.nodes.get(horizon_root)
+        if not root:
+            return None
+        if target_zone not in SEALED_ZONES:
+            target_zone = "unmatched_horizon"
+        root_zone = root.get("zone")
+        affected = self._transition_pod_state(horizon_root, target_zone)
+        for node in traversal.horizon_pod(horizon_root):
+            frozen = node.get("frozen_horizon_candidates")
+            if frozen is not None:
+                frozen.update({"neighbors": [], "links": [], "queries": [], "sources": [], "locked": True})
+        hypothesis = dict(root.get("bridge_hypothesis") or {})
+        entry = {"horizon_root": horizon_root, "source_node_id": hypothesis.get("source_node_id"),
+                 "external_domain": hypothesis.get("external_domain"),
+                 "query": hypothesis.get("isomorphism_claim") or hypothesis.get("external_domain"),
+                 "rationale": rationale or reason, "link_type": link_type}
+        if target_zone == "falsified_horizon":
+            self.state.setdefault("negative_bridges", []).append(entry)
+        else:
+            fingerprint = f"{root.get('title') or ''} {hypothesis.get('isomorphism_claim') or hypothesis.get('external_domain') or ''}".strip()
+            self.state.setdefault("probe_ledger", []).append({"fp": fingerprint})
+        self.emit({"kind": ("bridge_falsified_and_sealed" if target_zone == "falsified_horizon"
+                            else "bridge_unmatched_and_sealed"),
+                   "horizon_root": horizon_root, "reason": reason,
+                   "target_zone": target_zone, "nodes": affected})
+        if root_zone in FENCED_ZONES:
+            self.emit({"kind": "horizon_pod_sealed", "horizon_root": horizon_root,
+                       "reason": reason, "target_zone": target_zone, "nodes": affected})
+        # The cross-domain cooldown restarts from pod closure, never from the
+        # exact step that closed it.
+        traversal.data["last_leap_actions"] = int(self.state.get("actions_used", 0))
+        return entry
+
+    def _settle_empty_horizon_pod(self, horizon_root, *, exclude_action=None, resumed=False):
+        """REQ-01: no first-hop pod may stay dangling once its search has completed.
+
+        One bounded in-pod de-anchored retry is allowed; anything after that seals
+        the pod as falsified and records negative memory.  Returns the retry action
+        id when one is queued.
+        """
+        traversal = self.traversal
+        root = traversal.nodes.get(horizon_root)
+        if not root or root.get("zone") != "speculative_horizon":
+            return None
+        if traversal.horizon_read_count(horizon_root) > 0:
+            return None
+        members = {node["id"] for node in traversal.horizon_pod(horizon_root)}
+        open_actions = []
+        for action in self.store.actions(("pending", "deferred", "waiting_external")):
+            if action["action_id"] == exclude_action:
+                continue
+            node = traversal.nodes.get(action["payload"].get("node_id"))
+            if not node or node.get("zone") != "speculative_horizon":
+                continue
+            if node["id"] in members or node.get("horizon_root") == horizon_root:
+                open_actions.append(action)
+        if any(action["status"] in {"pending", "deferred", "waiting_external"}
+               for action in open_actions):
+            # A pod with any unresolved in-pod work is not empty yet.
+            return None
+        if int(root.get("empty_pod_retries", 0)) < 1:
+            query = self._empty_pod_retry_query(root)
+            if query:
+                root["empty_pod_retries"] = 1
+                provider_id = self.config["routes"][0]["id"]
+                anchor = f"empty-pod-retry-{root['id']}"
+                traversal.data["tasks"][anchor] = root["id"]
+                action_id = traversal.search(
+                    query, provider_id, "root", parent=anchor, title=query, relation="empty_pod_retry",
+                    node_fields={"zone": "speculative_horizon", "horizon_root": horizon_root,
+                                 "horizon_ttl": int(self.config.get("quarantine_ttl", 2)),
+                                 "bridge_hypothesis": dict(root.get("bridge_hypothesis") or {})})
+                self.emit({"kind": "empty_pod_retry_queued", "horizon_root": horizon_root,
+                           "action_id": action_id, "query": query})
+                return action_id
+        return self._seal_horizon_pod(horizon_root, reason="no_relevant_external_evidence",
+                                      target_zone="unmatched_horizon")
+
+    def _empty_pod_retry_query(self, root):
+        """One de-anchored, non-duplicate query for an empty pod (or ``None``)."""
+        from .traversal import contains_forbidden_anchor, extract_forbidden_anchors
+        anchors = extract_forbidden_anchors(self.config)
+        frozen = root.get("frozen_horizon_candidates") or {}
+        candidates = [*(frozen.get("neighbors") or []), *(frozen.get("queries") or [])]
+        hypothesis = dict(root.get("bridge_hypothesis") or {})
+        title = str(root.get("title") or "")
+        for candidate in candidates:
+            query = candidate.get("query") if isinstance(candidate, dict) else candidate
+            query = str(query or "").strip()
+            if not query or contains_forbidden_anchor(query, anchors):
+                continue
+            if query_identity(query) in self.traversal.data["queries"]:
+                continue
+            if outcome_blocked(candidate.get("title") if isinstance(candidate, dict) else title,
+                               query, self.state):
+                continue
+            return query
+        mechanism = str(hypothesis.get("structural_mechanism") or "").strip()
+        domain = str(hypothesis.get("external_domain") or "").strip()
+        for parts in ((domain, mechanism), (domain,), (mechanism,), (title,),
+                      (hypothesis.get("isomorphism_claim"),)):
+            query = " ".join(part for part in parts if part).strip()
+            if not query or contains_forbidden_anchor(query, anchors):
+                continue
+            if query_identity(query) in self.traversal.data["queries"]:
+                continue
+            if outcome_blocked(title, query, self.state):
+                continue
+            return query
+        return None
+
+    def _promote_horizon_pod(self, horizon_root, link_type, source_node_id):
+        """Positive closure: bridge the domain, thaw candidates and let foragers deepen.
+
+        The territory mode is decided statically *before* thawing from the count
+        of existing autonomous territories.  A surplus verified domain becomes a
+        first-class ``reference_only`` territory: zero budget, no sub-agents, no
+        resurrected work on resume.
+        """
+        from .traversal_boundary import record_bridge_verified
+        traversal = self.traversal
+        root = traversal.nodes[horizon_root]
+        territories = traversal.data.setdefault("territories", {})
+        max_territories = int(self.config.get("max_territories", 5))
+        autonomous_total = sum(1 for record in territories.values()
+                               if (record or {}).get("mode", "autonomous") == "autonomous")
+        mode = "autonomous" if autonomous_total < max_territories else "reference_only"
+        if mode == "autonomous":
+            affected = []
+            for node in traversal.horizon_pod(horizon_root):
+                node["zone"] = "bridged_domain"
+                node["horizon_ttl"] = None
+                affected.append(node["id"])
+        else:
+            affected = self._transition_pod_state(horizon_root, "bridged_domain")
+            for node in traversal.horizon_pod(horizon_root):
+                if node.get("zone") == "bridged_domain":
+                    node["horizon_ttl"] = None
+        frozen = root.get("frozen_horizon_candidates") or {"neighbors": [], "links": []}
+        thawed = list(frozen.get("neighbors") or [])
+        provider_id = self.config["routes"][0]["id"]
+        density = int(self.config.get("density", 3))
+        thaw_limit = max(density, 5)
+        anchor = f"bridge-thaw-{horizon_root}"
+        traversal.data["tasks"][anchor] = horizon_root
+        seeded = 0
+        if mode == "autonomous":
+            for neighbor in thawed:
+                if seeded >= thaw_limit:
+                    break
+                query = str((neighbor or {}).get("query") or "").strip()
+                if not query or query_identity(query) in traversal.data["queries"]:
+                    continue
+                traversal.search(query, provider_id, "root", parent=anchor,
+                                 title=(neighbor or {}).get("title"), relevance=(neighbor or {}).get("relevance"),
+                                 relation="bridged_thaw", node_fields={"zone": "bridged_domain"})
+                seeded += 1
+        root["frozen_horizon_candidates"] = {"neighbors": [], "links": [], "queries": [], "sources": [],
+                                             "locked": False, "thawed": seeded}
+        if source_node_id and source_node_id in traversal.nodes:
+            edge = {"from": source_node_id, "to": horizon_root, "kind": "verified_bridge",
+                    "link_type": link_type}
+            if edge not in traversal.data["edges"]:
+                traversal.data["edges"].append(edge)
+                traversal._topology_sig = None
+                traversal._distances()
+        region_id = self._territory_region(horizon_root)
+        traversal.ensure_territory(
+            horizon_root, region_id=region_id,
+            label=str((root.get("bridge_hypothesis") or {}).get("external_domain")
+                      or root.get("title") or ""),
+            link_type=link_type, source_node_id=source_node_id,
+            mode=mode,
+            action_budget=(int(self.config.get("territory_action_budget", 24))
+                           if mode == "autonomous" else 0))
+        traversal.deposit_reward(horizon_root, 1.2)
+        record_bridge_verified(self, horizon_root)
+        self.emit({"kind": "bridge_verified", "horizon_root": horizon_root,
+                   "source_node_id": source_node_id, "link_type": link_type,
+                   "mode": mode, "nodes": affected, "thawed_queries": seeded})
+        self.emit({"kind": "secondary_domain_activated", "horizon_root": horizon_root,
+                   "mode": mode, "nodes": affected, "thawed_queries": seeded,
+                   "territory_agents": (traversal.data.get("territories", {}).get(horizon_root) or {}).get("agents", [])})
+        # The pod closed: start the next cadence cooldown window from here.
+        traversal.data["last_leap_actions"] = int(self.state.get("actions_used", 0))
+        # The pod may already hold relevant read evidence: screen it for lateral links.
+        self._screen_lateral_candidates(horizon_root)
+        return seeded
+
+    def _territory_region(self, horizon_root):
+        slug = hashlib.sha256(("bridge:" + horizon_root).encode()).hexdigest()[:10]
+        region_id = f"bridged-{slug}"
+        return region_id if region_id in self.coordinator.regions else None
+
+    def _maybe_queue_bridge(self, horizon_root):
+        """After the pod finishes reading, queue one K<=3 branch-unique verification."""
+        traversal = self.traversal
+        root = traversal.nodes.get(horizon_root)
+        if not root or root.get("zone") != "speculative_horizon":
+            return None
+        if not traversal.horizon_pod_complete(horizon_root):
+            return None
+        if any(item["kind"] == "verify_bridge" and item["payload"].get("horizon_root") == horizon_root
+               for item in self.store.actions(("pending", "deferred", "waiting_external", "completed", "failed"))):
+            return None
+        hypothesis = dict(root.get("bridge_hypothesis") or {})
+        horizon = traversal.horizon_evidence(horizon_root)
+        if not horizon:
+            return self._seal_horizon_pod(horizon_root, reason="no_relevant_external_evidence",
+                                          target_zone="unmatched_horizon")
+        horizon_works = {record["work_id"] for record in horizon}
+        horizon = horizon[0]
+        launch = hypothesis.get("launch_node") or {}
+        launch_node = traversal.nodes.get(launch.get("node_id")) if launch.get("node_id") else None
+        launch_branch = (launch_node or {}).get("branch") or launch.get("branch")
+        launch_title = (launch_node or {}).get("title") or launch.get("title") or ""
+        # Origin pool: territory evidence for a bridged launch, else core witnesses.
+        pool = []
+        if launch_node is not None and launch_node.get("zone") == "bridged_domain":
+            territory_id = launch_node.get("territory_id")
+            pool = list(traversal.territory_evidence(territory_id)) if territory_id else []
+        else:
+            for uri, review in self.state["reviews"].items():
+                if not is_structural_witness(review):
+                    continue
+                if traversal.review_zone(uri, review) != "core":
+                    continue
+                node = traversal.resolve_review_node(uri, review)
+                if node is None:
+                    continue
+                pool.append(traversal._evidence_record(node, uri, review))
+        by_work = {}
+        for record in pool:
+            work_id = record.get("work_id")
+            if not work_id or work_id in horizon_works:
+                continue
+            previous = by_work.get(work_id)
+            if previous is None or float(record.get("relevance") or 0) > float(previous.get("relevance") or 0):
+                by_work[work_id] = record
+        if not by_work:
+            self.emit({"kind": "bridge_source_anchor_missing", "horizon_root": horizon_root,
+                       "reason": "a distinct structural-witness origin work with a saved read_ref is required"})
+            return None
+        core_witness = hypothesis.get("core_witness") or {}
+        witness_excerpt = ""
+        if core_witness and core_witness.get("url"):
+            witness_excerpt = self.state["reviews"].get(core_witness["url"], {}).get("source_excerpt", "")
+        query_tokens = structural_tokens(
+            f"{launch_title} {witness_excerpt} {hypothesis.get('isomorphism_claim') or ''}")
+        idf = traversal.corpus_idf()
+
+        def branch_of(record):
+            review = self.state["reviews"].get(record.get("url"), {})
+            node = traversal.resolve_review_node(record.get("url"), review)
+            return (node or {}).get("branch")
+
+        def base_score(record):
+            work_id = record.get("work_id")
+            score = 0.0
+            if core_witness and work_id == core_witness.get("work_id"):
+                score += 0.6
+            if branch_of(record) == launch_branch:
+                score += 0.3
+            score += cosine_idf(
+                structural_tokens(f"{record.get('title') or ''} {record.get('excerpt') or ''}"),
+                query_tokens, idf.idf)
+            score += 0.05 * float(record.get("relevance") or 0.0)
+            return score
+
+        ranked = sorted(by_work.values(),
+                        key=lambda record: (-base_score(record),
+                                            hashlib.sha256(str(record.get("work_id")).encode()).hexdigest()))
+        shortlist, used_branches = [], set()
+        for record in ranked:
+            branch = branch_of(record)
+            if branch in used_branches:
+                continue
+            used_branches.add(branch)
+            shortlist.append(record)
+            if len(shortlist) == 3:
+                break
+        if len(shortlist) < 3:
+            for record in ranked:
+                if record in shortlist:
+                    continue
+                shortlist.append(record)
+                if len(shortlist) == 3:
+                    break
+        candidate_urls = [record["url"] for record in shortlist]
+        slug = hashlib.sha256(("bridge:" + horizon_root).encode()).hexdigest()[:10]
+        region_id, option_id = f"bridged-{slug}", f"bridge-{slug}"
+        label = str(hypothesis.get("external_domain") or horizon["url"])
+        bridge = self._register_bridge_structures(region_id, label, option_id,
+                                                 [*candidate_urls, horizon["url"]])
+        effect_id = bridge.proposal_id
+        self.state["effects"][effect_id] = {"status": "awaiting_result",
+                                            "before_options": list(self.ledger.options)}
+        payload = {"node_id": horizon_root, "option_id": option_id, "proposal_id": effect_id,
+                   "horizon_root": horizon_root, "region_id": region_id,
+                   "source_node_id": hypothesis.get("source_node_id"),
+                   "launch_node_id": launch.get("node_id"),
+                   "bridge_hypothesis": hypothesis,
+                   "external_domain": hypothesis.get("external_domain"),
+                   "query": hypothesis.get("isomorphism_claim"),
+                   "core_candidates": shortlist, "core_evidence": shortlist[0],
+                   "horizon_evidence": horizon}
+        action_id = self.store.enqueue("verify_bridge", payload, priority=2.0,
+                                       identity=[horizon_root, "verify_bridge"])
+        traversal.bind(action_id, horizon_root)
+        self.emit({"kind": "bridge_verification_queued", "horizon_root": horizon_root,
+                   "action_id": action_id, "region_id": region_id,
+                   "core_works": [record["work_id"] for record in shortlist],
+                   "horizon_work": horizon["work_id"]})
+        return action_id
+
+    def _sweep_unverified_pods(self):
+        """Re-attempt pod closure after any read: core evidence may have arrived later."""
+        if not self.traversal:
+            return []
+        queued = []
+        for node in list(self.traversal.nodes.values()):
+            if node.get("zone") == "speculative_horizon" and node.get("horizon_root") == node["id"]:
+                action_id = self._maybe_queue_bridge(node["id"])
+                if action_id:
+                    queued.append(action_id)
+        return queued
+
+    @staticmethod
+    def _normalized_scores(scores):
+        """Validate the four v4.1 score dimensions, normalizing v3 key aliases."""
+        if not isinstance(scores, dict):
+            raise ValueError("bridge verification requires four-dimensional scores")
+        legacy_aliases = {
+            "structural_form": "mechanism_correspondence",
+            "operator_correspondence": "mechanism_correspondence",
+            "invariant_conservation": "invariant_preservation",
+            "transferability": "transfer_feasibility",
+            "evidence_grounding": "evidence_grounding",
+        }
+        cleaned = {}
+        for key, value in scores.items():
+            name = str(key)
+            name = name if name in SCORE_KEYS else legacy_aliases.get(name, name)
+            if name not in SCORE_KEYS:
+                continue
+            if type(value) not in {int, float} or not 0 <= value <= 1:
+                raise ValueError("bridge scores must be numbers between 0 and 1")
+            cleaned[name] = float(value)
+        if not cleaned:
+            raise ValueError("bridge verification requires four-dimensional scores")
+        if not all(key in cleaned for key in SCORE_KEYS):
+            # Legacy v3 verdicts carried four differently named dimensions.
+            if len(scores) < 4:
+                raise ValueError("bridge verification requires four-dimensional scores")
+            fallback = sum(cleaned.values()) / len(cleaned)
+            for key in SCORE_KEYS:
+                cleaned.setdefault(key, fallback)
+        return {key: cleaned[key] for key in SCORE_KEYS}
+
+    @staticmethod
+    def _refutation_grounded(span, candidates, horizon):
+        """A refutation is grounded when its verbatim span occurs in ANY
+        supplied candidate excerpt (K=3 judges may quote candidate 2/3) or in
+        the horizon excerpt.  A single dict is accepted for legacy callers."""
+        from .campaign import normalize_text
+        if count_distinct_non_function_tokens(span or "") < 3:
+            return False
+        normalized = normalize_text(span or "")
+        if not normalized:
+            return False
+        if isinstance(candidates, dict):
+            candidates = [candidates]
+        excerpts = [normalize_text((horizon or {}).get("excerpt", ""))]
+        excerpts.extend(normalize_text((candidate or {}).get("excerpt", ""))
+                        for candidate in (candidates or []))
+        return any(normalized in excerpt for excerpt in excerpts if excerpt)
+
+    def _verify_legacy_bridge(self, action, response):
+        """Legacy research-mode bridge: two grounded independent reviews, no traversal anchors."""
         if type(response.get("verified")) is not bool or not response.get("rationale"):
             raise ValueError("bridge verification requires a verdict and rationale")
         refs = response.get("evidence_refs", [])
         read_refs = response.get("read_refs", [])
-        groups = set()
         if len(refs) != len(read_refs):
             raise ValueError("bridge references require matching reading receipts")
+        groups = set()
         for uri, path in zip(refs, read_refs):
             uri = canonicalize_reference(uri)
             reviewed = self.state["reviews"].get(uri)
@@ -1038,9 +1874,304 @@ class ActiveWorkflow:
             notes=response["rationale"], connected_component=option.bridge_to, evidence_refs=refs)
         self._replace_observation(option, observed, agent.agent_id)
         self.coordinator.observe(agent.agent_id, observed)
-        self.state["effects"][action["payload"]["proposal_id"]]["status"] = "effective" if response["verified"] else "accepted_no_effect"
-        self.emit({"kind": "bridge_verified", "option_id": option.option_id,
+        self.state["effects"][action["payload"]["proposal_id"]]["status"] = (
+            "effective" if response["verified"] else "accepted_no_effect")
+        self.emit({"kind": "bridge_option_settled", "option_id": option.option_id,
                    "status": self.ledger.status[option.option_id], "reason": response["rationale"]})
+        return {"selected_core_index": None}
+
+    def _verify_bridge(self, action, response):
+        if action["payload"].get("bridge_scope") == "lateral":
+            return self._verify_lateral_bridge(action, response)
+        payload = action["payload"]
+        candidates = list(payload.get("core_candidates") or [])
+        if not candidates and payload.get("core_evidence"):
+            # Legacy v3 payload loaded from an old checkpoint.
+            candidates = [payload["core_evidence"]]
+        if self.traversal is None or (not payload.get("horizon_root") and not candidates):
+            return self._verify_legacy_bridge(action, response)
+        if type(response.get("verified")) is not bool or not response.get("rationale"):
+            raise ValueError("bridge verification requires a verdict and rationale")
+        horizon = payload.get("horizon_evidence") or {}
+        if not candidates or not horizon.get("url") or not horizon.get("read_ref"):
+            raise ValueError("bridge verification requires at least one core candidate and a horizon receipt")
+        raw_index = response.get("selected_core_index")
+        if raw_index is None:
+            selected_index = 0
+        elif type(raw_index) is not int:
+            raise ValueError("selected_core_index must be an integer")
+        elif raw_index == 0:
+            # 0 is the lateral marker; a domain judge is prompted with 1..K.
+            # Keep the first candidate as the tolerant legacy default.
+            selected_index = 0
+        elif 1 <= raw_index <= len(candidates):
+            selected_index = raw_index - 1
+        else:
+            raise ValueError("selected_core_index is outside the supplied core candidates")
+        chosen_core = candidates[selected_index]
+        refs = response.get("evidence_refs", [])
+        read_refs = response.get("read_refs", [])
+        groups = set()
+        zones = []
+        if len(refs) != len(read_refs):
+            raise ValueError("bridge references require matching reading receipts")
+        expected_urls = {canonicalize_reference(chosen_core["url"]), canonicalize_reference(horizon["url"])}
+        actual_urls = [canonicalize_reference(str(uri)) for uri in refs]
+        expected_paths = {str(chosen_core["read_ref"]), str(horizon["read_ref"])}
+        if (len(actual_urls) != len(set(actual_urls)) or set(actual_urls) != expected_urls
+                or len(read_refs) != len(set(read_refs)) or set(map(str, read_refs)) != expected_paths):
+            raise ValueError("bridge evidence_refs/read_refs must match the selected core candidate and horizon")
+        for uri, path in zip(refs, read_refs):
+            uri = canonicalize_reference(uri)
+            reviewed = self.state["reviews"].get(uri)
+            if not reviewed or reviewed["decision"] != "relevant" or reviewed["read_ref"] != path:
+                raise ValueError("bridge evidence must have an applied relevant content review")
+            self._validated_review(uri, reviewed)
+            groups.add(reviewed.get("work_id") or uri)
+            zones.append((self.traversal.review_zone(uri, reviewed),
+                          self.traversal.review_horizon_root(uri, reviewed)))
+        if response["verified"] and len(groups) < 2:
+            raise ValueError("bridge requires at least two independent work groups")
+        horizon_root = payload.get("horizon_root")
+        link_type = normalize_link_type(response.get("intrinsic_link_type") or "none")
+        scores = self._normalized_scores(response.get("scores"))
+        failure_mode = str(response.get("failure_mode") or "none").strip().lower()
+        if response["verified"]:
+            failure_mode = "none"
+        elif failure_mode not in {"none", "unsupported", "refuted"}:
+            failure_mode = "unsupported"
+        elif failure_mode == "none":
+            failure_mode = "unsupported"
+        refutation_span = str(response.get("refutation_span") or "")
+        if horizon_root and response["verified"]:
+            core_refs = [zone for zone, _ in zones if zone in HARVEST_ZONES]
+            horizon_refs = [(zone, root) for zone, root in zones
+                            if zone in FENCED_ZONES and root == horizon_root]
+            if not core_refs or not horizon_refs:
+                raise ValueError("bridge verification requires one origin and one quarantined horizon work")
+        option = self.ledger.options[payload["option_id"]]
+        agent = next(iter(self.coordinator.agents.values()))
+        self.coordinator.move(agent.agent_id, option)
+        observed = Observation(response["verified"], [], .9 if response["verified"] else 0,
+            notes=response["rationale"], connected_component=option.bridge_to, evidence_refs=refs)
+        self._replace_observation(option, observed, agent.agent_id)
+        self.coordinator.observe(agent.agent_id, observed)
+        self.state["effects"][payload["proposal_id"]]["status"] = "effective" if response["verified"] else "accepted_no_effect"
+        self.emit({"kind": "bridge_option_settled", "option_id": option.option_id,
+                   "status": self.ledger.status[option.option_id], "reason": response["rationale"],
+                   "selected_core_index": selected_index, "scores": scores,
+                   "failure_mode": failure_mode})
+        if horizon_root:
+            if response["verified"]:
+                self._promote_horizon_pod(horizon_root, link_type, payload.get("source_node_id"))
+            else:
+                refuted = (failure_mode == "refuted"
+                           and self._refutation_grounded(refutation_span, candidates, horizon))
+                self._seal_horizon_pod(
+                    horizon_root,
+                    reason=("verbatim_refutation" if refuted else "unmatched_by_dual_anchor_verification"),
+                    rationale=response["rationale"], link_type=link_type,
+                    target_zone="falsified_horizon" if refuted else "unmatched_horizon")
+        return {"selected_core_index": selected_index, "failure_mode": failure_mode,
+                "scores": scores}
+
+    def _lateral_right_candidates(self, territory_id):
+        """At most one IDF-cosine territory partner and one non-origin core branch."""
+        traversal = self.traversal
+        territories = traversal.data.get("territories") or {}
+        left_records = traversal.territory_evidence(territory_id)
+        if not left_records:
+            return []
+        idf = traversal.corpus_idf()
+
+        def vector(record):
+            return structural_tokens(f"{record.get('title') or ''} {record.get('excerpt') or ''}")
+
+        def best_pair(right_records):
+            best = None
+            for left in left_records[:5]:
+                for right in right_records[:5]:
+                    score = cosine_idf(vector(left), vector(right), idf.idf)
+                    key = (score, float(left.get("relevance") or 0),
+                           float(right.get("relevance") or 0),
+                           str(left.get("work_id")), str(right.get("work_id")))
+                    if best is None or key > best[0]:
+                        best = (key, left, right)
+            return best
+
+        territory_options = []
+        for other_id in sorted(territories):
+            if other_id == territory_id:
+                continue
+            record = territories.get(other_id) or {}
+            if record.get("status") not in {None, "active", "budget_exhausted", "saturated",
+                                            "reference_archived"}:
+                continue
+            right_records = traversal.territory_evidence(other_id)
+            pair = best_pair(right_records) if right_records else None
+            if pair is not None:
+                territory_options.append((pair[0][0], other_id, pair))
+        territory_options.sort(reverse=True)
+        candidates = []
+        if territory_options:
+            _, other_id, (_, left, right) = territory_options[0]
+            candidates.append({"kind": "territory", "id": other_id,
+                               "left": left, "right": right,
+                               "left_node_id": left["node_id"],
+                               "right_node_id": right["node_id"],
+                               "left_side": territory_id, "right_side": other_id})
+        origin_branch = (territories.get(territory_id) or {}).get("origin_branch")
+        protected = {origin_branch, "origin", "", None}
+        branches = {node.get("branch") for node in traversal.nodes.values()
+                    if node.get("branch") not in protected and node.get("zone", "core") == "core"}
+        branch_options = []
+        for branch in branches:
+            evidence = traversal.core_branch_evidence(branch, min_relevance=.80)
+            pair = best_pair(evidence) if evidence else None
+            if pair is not None:
+                branch_options.append((pair[0][0], str(branch), pair))
+        branch_options.sort(reverse=True)
+        if branch_options:
+            _, branch, (_, left, right) = branch_options[0]
+            candidates.append({"kind": "core_branch", "id": branch,
+                               "left": left, "right": right,
+                               "left_node_id": left["node_id"],
+                               "right_node_id": right["node_id"],
+                               "left_side": territory_id, "right_side": branch})
+        return candidates
+
+    def _screen_lateral_candidates(self, territory_id):
+        """Stage one: enqueue every not-yet-checked Top-1 pair for a real audit."""
+        traversal = self.traversal
+        if not territory_id or territory_id not in (traversal.data.get("territories") or {}):
+            return []
+        checked = set(traversal.data.setdefault("checked_lateral_pairs", []))
+        enqueued = []
+        for candidate in self._lateral_right_candidates(territory_id):
+            left, right = candidate["left"], candidate["right"]
+            pair_key = "|".join(sorted([f"{left['work_id']}@{left['url']}",
+                                        f"{right['work_id']}@{right['url']}"]))
+            if pair_key in checked:
+                continue
+            checked.add(pair_key)
+            traversal.data["checked_lateral_pairs"] = sorted(checked)
+            overlap = traversal.mechanism_overlap(left, right)
+            action_id = self._queue_lateral_bridge(territory_id, candidate, overlap)
+            if action_id:
+                enqueued.append(action_id)
+        return enqueued
+
+    def _queue_lateral_bridge(self, territory_id, candidate, overlap):
+        traversal = self.traversal
+        max_territories = int(self.config.get("max_territories", 5))
+        lateral_limit = 2 * max(1, max_territories)
+        used = int(self.state.get("lateral_audits_used", 0))
+        if used >= lateral_limit:
+            self.emit({"kind": "lateral_audit_budget_reached", "territory_id": territory_id,
+                       "lateral_audits_used": used, "lateral_audit_budget": lateral_limit})
+            return None
+        left, right = candidate["left"], candidate["right"]
+        slug = hashlib.sha256(("lateral:" + candidate["kind"] + ":"
+                               + candidate["left_side"] + ":" + candidate["right_side"]).encode()).hexdigest()[:10]
+        region_id, option_id = f"lateral-{slug}", f"lateral-bridge-{slug}"
+        label = f"lateral {candidate['left_side']} <-> {candidate['right_side']}"
+        bridge = self._register_bridge_structures(region_id, label, option_id,
+                                                 [left["url"], right["url"]])
+        effect_id = bridge.proposal_id
+        self.state["effects"][effect_id] = {"status": "awaiting_result",
+                                            "before_options": list(self.ledger.options)}
+        self.state["lateral_audits_used"] = used + 1
+        hypothesis = {"left_side": candidate["left_side"], "right_side": candidate["right_side"],
+                      "pair_kind": candidate["kind"], "shared_mechanism_words": overlap,
+                      "left_title": left.get("title"), "right_title": right.get("title")}
+        payload = {"node_id": candidate["left_node_id"], "option_id": option_id,
+                   "proposal_id": effect_id, "region_id": region_id,
+                   "bridge_scope": "lateral", "pair_kind": candidate["kind"],
+                   "lateral_audit": True,
+                   "left_side": candidate["left_side"], "right_side": candidate["right_side"],
+                   "left_node_id": candidate["left_node_id"], "right_node_id": candidate["right_node_id"],
+                   "bridge_hypothesis": hypothesis,
+                   "core_candidates": [left], "core_evidence": left,
+                   "horizon_evidence": right,
+                   "shared_mechanism_words": overlap}
+        action_id = self.store.enqueue("verify_bridge", payload, priority=2.0,
+                                       identity=["lateral", candidate["kind"],
+                                                 candidate["left_side"], candidate["right_side"]])
+        traversal.bind(action_id, candidate["left_node_id"])
+        self.emit({"kind": "lateral_bridge_queued", "territory_id": territory_id,
+                   "partner": candidate["right_side"], "pair_kind": candidate["kind"],
+                   "action_id": action_id, "shared_mechanism_words": overlap,
+                   "lateral_audits_used": self.state["lateral_audits_used"]})
+        return action_id
+
+    def _verify_lateral_bridge(self, action, response):
+        """Stage two: honest verdict; never seal an established domain."""
+        if type(response.get("verified")) is not bool or not response.get("rationale"):
+            raise ValueError("lateral bridge verification requires a verdict and rationale")
+        payload = action["payload"]
+        left = (payload.get("core_candidates") or [payload.get("core_evidence") or {}])[0]
+        right = payload.get("horizon_evidence") or {}
+        if response.get("selected_core_index") not in {None, 0}:
+            raise ValueError("lateral bridge must select core candidate index 0")
+        refs = response.get("evidence_refs", [])
+        read_refs = response.get("read_refs", [])
+        if len(refs) != len(read_refs):
+            raise ValueError("lateral bridge references require matching reading receipts")
+        expected_urls = {canonicalize_reference(str(left.get("url"))), canonicalize_reference(str(right.get("url")))}
+        actual_urls = [canonicalize_reference(str(uri)) for uri in refs]
+        expected_paths = {str(left.get("read_ref")), str(right.get("read_ref"))}
+        if (len(actual_urls) != len(set(actual_urls)) or set(actual_urls) != expected_urls
+                or len(read_refs) != len(set(read_refs)) or set(map(str, read_refs)) != expected_paths):
+            raise ValueError("lateral bridge evidence must match both supplied anchors")
+        groups = set()
+        for uri, path in zip(refs, read_refs):
+            uri = canonicalize_reference(uri)
+            reviewed = self.state["reviews"].get(uri)
+            if not reviewed or reviewed["decision"] != "relevant" or reviewed["read_ref"] != path:
+                raise ValueError("lateral bridge evidence must have an applied relevant content review")
+            self._validated_review(uri, reviewed)
+            groups.add(reviewed.get("work_id") or uri)
+        if response["verified"] and len(groups) < 2:
+            raise ValueError("lateral bridge requires at least two independent work groups")
+        link_type = normalize_link_type(response.get("intrinsic_link_type") or "none")
+        scores = self._normalized_scores(response.get("scores"))
+        traversal = self.traversal
+        left_id, right_id = payload.get("left_node_id"), payload.get("right_node_id")
+        option = self.ledger.options[payload["option_id"]]
+        agent = next(iter(self.coordinator.agents.values()))
+        self.coordinator.move(agent.agent_id, option)
+        observed = Observation(response["verified"], [], .9 if response["verified"] else 0,
+            notes=response["rationale"], connected_component=option.bridge_to, evidence_refs=refs)
+        self._replace_observation(option, observed, agent.agent_id)
+        self.coordinator.observe(agent.agent_id, observed)
+        self.state["effects"][payload["proposal_id"]]["status"] = (
+            "effective" if response["verified"] else "accepted_no_effect")
+        entry = {"left_side": payload.get("left_side"), "right_side": payload.get("right_side"),
+                 "pair_kind": payload.get("pair_kind"), "left_node_id": left_id,
+                 "right_node_id": right_id, "rationale": response["rationale"],
+                 "link_type": link_type, "scores": scores,
+                 "shared_mechanism_words": payload.get("shared_mechanism_words") or []}
+        if response["verified"]:
+            edge = {"from": left_id, "to": right_id, "kind": "verified_lateral_bridge",
+                    "link_type": link_type}
+            if edge not in traversal.data["edges"]:
+                traversal.data["edges"].append(edge)
+                traversal._topology_sig = None
+                traversal._distances()
+            traversal.data.setdefault("lateral_bridges", []).append(entry)
+            for node_id in (left_id, right_id):
+                if node_id in traversal.nodes:
+                    traversal.deposit_reward(node_id, .6)
+            self.emit({"kind": "lateral_bridge_verified", "left_node_id": left_id,
+                       "right_node_id": right_id, "link_type": link_type,
+                       "rationale": response["rationale"]})
+        else:
+            self.state.setdefault("negative_lateral_bridges", []).append(entry)
+            self.emit({"kind": "lateral_bridge_rejected", "left_node_id": left_id,
+                       "right_node_id": right_id, "link_type": link_type,
+                       "rationale": response["rationale"],
+                       "reason": "no intrinsic cross-domain link was proven; both domains stay independent"})
+        return {"selected_core_index": 0, "scores": scores}
 
     def _challenge_result(self, action, response):
         stance = response.get("stance")
@@ -1066,23 +2197,36 @@ class ActiveWorkflow:
         self.emit({"kind": "claim_challenged", "claim_id": claim["id"], "stance": stance,
                    "reason": review["rationale"]})
 
+    def _assert_not_finalized(self):
+        if self.state.get("finalized"):
+            raise ValueError("campaign is finalized; call resume_finalized before further actions")
+
     def control(self, *, paused=None, budgets=None, retry_action_id=None, parameters=None):
+        self._assert_not_finalized()
         with self.store.transaction():
             if paused is not None:
                 if type(paused) is not bool:
                     raise ValueError("paused must be boolean")
                 self.state["paused"] = bool(paused)
             if budgets:
+                from dataclasses import replace
                 allowed = {"request_budget", "read_budget", "plan_budget", "challenge_budget", "review_budget", "tool_budget", "expansion_budget"}
                 if not set(budgets) <= allowed or any(type(value) is not int or value < 1 for value in budgets.values()):
                     raise ValueError("budgets must be positive integer limits")
                 self.config.update(budgets)
                 self.store.put("config", self.config)
-                self.coordinator.budget.policy = type(self.coordinator.budget.policy)(
-                    request_budget=self.config.get("request_budget", 12))
+                self.coordinator.budget.policy = replace(
+                    self.coordinator.budget.policy,
+                    request_budget=self.config.get("request_budget", self.coordinator.budget.policy.request_budget),
+                    review_budget=self.config.get("review_budget", self.coordinator.budget.policy.review_budget),
+                )
             if parameters:
                 from .traversal import validate_parameters
-                if not self.traversal or not set(parameters) <= {"step_size", "density", "precision", "pheromone_strength", "evaporation", "ai_search_decisions", "continuous_traversal"}:
+                allowed = {"step_size", "density", "precision", "pheromone_strength", "evaporation",
+                           "ai_search_decisions", "continuous_traversal", "quarantine_ttl",
+                           "stagnation_leap_patience", "stagnation_dup_ratio", "lineage_momentum",
+                           "branch_hysteresis", "transient_seed_retries"}
+                if not self.traversal or not set(parameters) <= allowed:
                     raise ValueError("parameters require a traversal campaign and known traversal keys")
                 if "ai_search_decisions" in parameters and type(parameters["ai_search_decisions"]) is not bool:
                     raise ValueError("ai_search_decisions must be boolean")
@@ -1091,6 +2235,8 @@ class ActiveWorkflow:
                     for node in self.traversal.nodes.values():
                         node["pheromone"] = self.traversal.local_trail(node)
                         node["marked_at"] = self.traversal.data["tick"]
+                        node["reward_trail"] = self.traversal.local_reward_trail(node)
+                        node["reward_marked_at"] = self.traversal.data["tick"]
                 self.config.update(parameters)
                 if parameters.get("continuous_traversal") and not self.traversal.data.get("search_completed_migrated"):
                     for action in self.store.actions(("completed",)):
@@ -1126,18 +2272,19 @@ class ActiveWorkflow:
             self.commit()
         return self.export()
 
-    def export(self):
+    def export(self, *, include_trace: bool = True):
         if self.memory and self.memory_summary is None:
             self.memory_summary = self.memory.status()
         self._project_checkpoint(self.store.get("checkpoint"))
         write(self.directory / "campaign.json", self.config)
         write(self.directory / "reviews.json", self.state["reviews"])
-        frames = self.store.frames(self.config.get("trace_limit", 1000))
-        trace = {"schema_version": "3", "run_id": self.directory.name,
-            "source_mode": self.config.get("source_mode", "real"), "frames": frames,
-            "first_seq": frames[0]["seq"] if frames else None,
-            "history_store": "workflow.sqlite3"}
-        write(self.directory / "trace.json", trace)
+        if include_trace:
+            frames = self.store.frames(self.config.get("trace_limit", 1000))
+            trace = {"schema_version": "3", "run_id": self.directory.name,
+                "source_mode": self.config.get("source_mode", "real"), "frames": frames,
+                "first_seq": frames[0]["seq"] if frames else None,
+                "history_store": "workflow.sqlite3"}
+            write(self.directory / "trace.json", trace)
         sources = [{**source, "review": self.state["reviews"].get(uri)}
                    for uri, source in self.state["sources"].items()]
         write(self.directory / "sources.json", sources)
@@ -1147,6 +2294,18 @@ class ActiveWorkflow:
             request = json.loads(request_file.read_text(encoding="utf-8")) if request_file.is_file() else self.request(action)
             pending.append({**request, "request_file": str(request_file),
                 "response_file": str(self.mailbox._path("responses", action["action_id"]))})
+        harvest_reviews = {}
+        harvest_states = {}
+        for uri, review in self.state["reviews"].items():
+            if self.traversal:
+                zone = self.traversal.review_zone(uri, review)
+                mode = self.traversal.review_territory_mode(uri, review)
+            else:
+                zone, mode = review.get("zone", "core"), None
+            state_label = harvest_state(review, zone, mode)
+            harvest_states[uri] = state_label
+            if zone in HARVEST_ZONES:
+                harvest_reviews[uri] = review
         summary = {"run_id": self.directory.name, "goal": self.config["goal"],
             "mode": "active", "source_mode": self.config.get("source_mode", "real"),
             "strategy": self.config.get("strategy", "research"),
@@ -1154,10 +2313,15 @@ class ActiveWorkflow:
             "requests_used": self.state["usage"].get("search", 0),
             "budget": self.coordinator.budget.to_dict(), "source_urls": len(sources),
             "source_hits": len(self.ledger.evidence.hits), "content_reviews": len(self.state["reviews"]),
-            "relevant_reviews": sum(review["decision"] == "relevant" for review in self.state["reviews"].values()),
+            "relevant_reviews": sum(review["decision"] == "relevant" for review in harvest_reviews.values()),
+            "bridged_reviews": sum(review["decision"] == "relevant"
+                                   and harvest_states.get(uri) in {"harvested_territory", "verified_reference"}
+                                   for uri, review in self.state["reviews"].items()),
+            "quarantined_reviews": sum(label in {"quarantined_witness", "unmatched_witness", "falsified_witness"}
+                                       for label in harvest_states.values()),
             "evaluation_counts": dict(Counter(review.get("evaluation_status", "not_evaluated")
                                                for review in self.state["reviews"].values())),
-            "relevant_entities": len({review.get("work_id") or uri for uri, review in self.state["reviews"].items()
+            "relevant_entities": len({review.get("work_id") or uri for uri, review in harvest_reviews.items()
                                       if review["decision"] == "relevant"}),
             "tokens": self.state["tokens"], "workflow": self.status(),
             "cost_note": "宿主未报告的费用与 token 保持未知。动作预算与宿主工具调用分别登记。",
@@ -1170,7 +2334,15 @@ class ActiveWorkflow:
         if self.traversal:
             graph = summary["workflow"]["traversal"]
             summary["report"].update({"coverage": graph["visited"] / graph["discovered"],
-                "coverage_label": "已发现图的访问比例"})
+                "coverage_label": "已发现图的访问比例",
+                "zone_counts": graph["zone_counts"],
+                "horizon_pods": graph["horizon_pods"],
+                "negative_bridges": len(self.state.get("negative_bridges", [])),
+                "core_bridged_evidence": {
+                    zone: sum(1 for uri, review in self.state["reviews"].items()
+                              if self.traversal.review_zone(uri, review) == zone
+                              and review["decision"] == "relevant")
+                    for zone in ("core", "bridged_domain")}})
         write(self.directory / "summary.json", summary)
         write(self.directory / "actions.json", self.store.actions())
         if self.traversal:
@@ -1218,7 +2390,7 @@ class ActiveWorkflow:
             lines += [f"### [{source['title']}]({source['url']})", "",
                 review["rationale"] if review else "等待宿主阅读。", ""]
             if review:
-                lines += [f"证据级别为 {review['evidence_level']}，当前动态评估为 {review.get('evaluation_status', 'not_evaluated')}。", review["source_excerpt"],
+                lines += [f"证据状态为 {review_access_state(review) or 'pending'}，当前动态评估为 {review.get('evaluation_status', 'not_evaluated')}。", review["source_excerpt"],
                           f"阅读记录保存在 {review['read_ref']}。", ""]
         if self.traversal:
             traversal = self.traversal.status()
@@ -1321,7 +2493,7 @@ def activate(source, target):
             workflow.close()
 
 
-def check(directory):
+def check(directory, *, include_trace: bool = True):
     directory = Path(directory)
     with run_lock(directory):
         workflow = ActiveWorkflow(directory)
@@ -1331,11 +2503,18 @@ def check(directory):
                 errors.extend(workflow.traversal.errors())
             if not workflow.store.integrity():
                 errors.append("SQLite integrity failed")
-            frames = workflow.store.frames()
-            if [frame["seq"] for frame in frames] != list(range(1, len(frames) + 1)):
+            frame_count = 0
+            last_frame = None
+            discontinuous = False
+            for frame in workflow.store.iter_frames():
+                frame_count += 1
+                if frame["seq"] != frame_count:
+                    discontinuous = True
+                last_frame = frame
+            if discontinuous:
                 errors.append("event history is discontinuous")
-            summary = workflow.export()
-            if frames and frames[-1]["evidence_stats"] != workflow.ledger.evidence.stats():
+            summary = workflow.export(include_trace=include_trace)
+            if last_frame and last_frame["evidence_stats"] != workflow.ledger.evidence.stats():
                 errors.append("final replay differs from evidence ledger")
             for uri, review in workflow.state["reviews"].items():
                 try:
@@ -1353,7 +2532,7 @@ def check(directory):
                 path = workflow.mailbox._path("responses", action["action_id"])
                 if not path.is_file() or hashlib.sha256(encoded(json.loads(path.read_text(encoding="utf-8"))).encode()).hexdigest() != action["result_hash"]:
                     errors.append(f"action response changed: {action['action_id']}")
-            result = {"ok": not errors, "errors": errors, "frames": len(frames), "summary": summary}
+            result = {"ok": not errors, "errors": errors, "frames": frame_count, "summary": summary}
             write(directory / "audit.json", result)
             return result
         finally:

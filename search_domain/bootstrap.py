@@ -56,7 +56,7 @@ class SearchRequest:
     provider_ids: Sequence[str] = ()
     provider_weights: Mapping[str, float] = field(default_factory=dict)
     agent_count: int = 4
-    agent_roles: Sequence[str] = ("scout", "auditor", "synthesizer", "scout")
+    agent_roles: Sequence[str] = ("scout", "forager", "auditor", "bridge")
     evidence_threshold: float = 0.70
     max_steps: int = 1000
     max_rounds: int = 100
@@ -330,11 +330,14 @@ class SearchSession:
             ledger,
             capabilities=capability_registry,
         )
+        raw_coordinator = json.loads(coordinator_path.read_text(encoding="utf-8"))
+        saved_policy = raw_coordinator.get("budget", {}).get("policy", {})
+        override_keys = set(overrides or {})
         coordinator.budget.policy = BudgetPolicy(
-            review_budget=request.review_budget,
-            request_budget=request.request_budget,
-            fairness_window=request.fairness_window,
-            max_starvation_rounds=request.max_starvation_rounds,
+            review_budget=request.review_budget if ("review_budget" in override_keys or "review_budget" not in saved_policy) else int(saved_policy["review_budget"]),
+            request_budget=request.request_budget if ("request_budget" in override_keys or "request_budget" not in saved_policy) else int(saved_policy["request_budget"]),
+            fairness_window=request.fairness_window if ("fairness_window" in override_keys or "fairness_window" not in saved_policy) else int(saved_policy["fairness_window"]),
+            max_starvation_rounds=request.max_starvation_rounds if ("max_starvation_rounds" in override_keys or "max_starvation_rounds" not in saved_policy) else int(saved_policy["max_starvation_rounds"]),
         )
         # Rebuild providers selected at initialization and dynamically
         # committed providers from their capability payloads.
@@ -441,6 +444,7 @@ class SearchBootstrapper:
         )
 
     def compile_plan(self, request: SearchRequest) -> SearchPlan:
+        from .adapters import vectorize_text
         obligations = self._obligations(request)
         constraints = dict(request.constraints)
         constraints.setdefault("open_world", True)
@@ -448,6 +452,7 @@ class SearchBootstrapper:
             goal_id=stable_id("search-goal", request.statement, tuple(obligations)),
             statement=request.statement,
             obligations=obligations,
+            intent_vector=vectorize_text(f"{request.statement} {' '.join(obligations)}"),
             constraints=constraints,
             evidence_threshold=request.evidence_threshold,
             root_component=request.root_component,

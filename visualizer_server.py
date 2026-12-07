@@ -10,6 +10,7 @@ replay source for the UI.  Real Codex work can POST event envelopes to
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import gzip
 import math
@@ -32,39 +33,115 @@ STATIC = ROOT / "visualizer"
 ARTIFACTS = ROOT / "artifacts"
 CAMPAIGN_LOCK = threading.Lock()
 REPLAY_LOCK = threading.Lock()
-REPLAY_CACHE = {}
+REPLAY_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+MAX_REPLAY_CACHE = 6
+
+
+def _sample_sqlite_frames(directory: Path, max_frames: int = 240) -> dict[str, Any] | None:
+    db_path = directory / "workflow.sqlite3"
+    if not db_path.is_file():
+        return None
+    from search_domain.actions import ActionStore
+    keep_kinds = {
+        "traversal_wave_advanced",
+        "traversal_outward_discovered",
+        "boundary_probes_queued",
+        "content_reviewed",
+        "action_completed",
+        "capability_effect_checked",
+        "evaluator_effect_checked",
+    }
+    first_seen: set[str] = set()
+    last_by_kind: dict[str, dict[str, Any]] = {}
+    kept: list[dict[str, Any]] = []
+    total = 0
+    last_frame = None
+    store = ActionStore(directory)
+    try:
+        for frame in store.iter_frames():
+            total += 1
+            last_frame = frame
+            kind = frame.get("kind", "")
+            if total == 1 or kind in keep_kinds:
+                kept.append(frame)
+            elif kind in {"host_search_requested", "host_action_requested", "candidates_ingested", "ai_search_decided"} and kind not in first_seen:
+                first_seen.add(kind)
+                kept.append(frame)
+            if kind in {"ai_search_decided", "action_selected"}:
+                if kind == "action_selected" and frame.get("routing_decision", {}).get("alternatives"):
+                    last_by_kind["action_selected_alt"] = frame
+                last_by_kind[kind] = frame
+    finally:
+        store.close()
+    if not kept and last_frame is None:
+        return None
+    seen_seqs = {f.get("seq") for f in kept}
+    for extra in list(last_by_kind.values()) + ([last_frame] if last_frame else []):
+        if extra and extra.get("seq") not in seen_seqs:
+            kept.append(extra)
+            seen_seqs.add(extra.get("seq"))
+    kept.sort(key=lambda f: f.get("seq", 0))
+    if len(kept) > max_frames:
+        stride = max(1, (len(kept) - 2) // (max_frames - 2))
+        trimmed = [kept[0]] + kept[1:-1:stride] + [kept[-1]]
+        kept = trimmed
+    summary_path = directory / "summary.json"
+    run_id = json.loads(summary_path.read_text(encoding="utf-8")).get("run_id", directory.name) if summary_path.is_file() else directory.name
+    return {"run_id": run_id, "total_events": total, "sampled_replay": True, "frames": kept}
 
 
 def replay_trace(directory):
     path = directory / "trace.json"
-    signature = (str(path), path.stat().st_mtime_ns, path.stat().st_size)
+    cache_key = str(path.resolve())
+    signature = (cache_key, path.stat().st_mtime_ns, path.stat().st_size)
     with REPLAY_LOCK:
-        if REPLAY_CACHE.get("signature") == signature:
-            return REPLAY_CACHE["trace"]
-        trace = json.loads(path.read_text(encoding="utf-8"))
-        fields = ("nodes", "edges", "agents", "regions", "workflow", "traversal",
-                  "pheromone", "pheromone_routes", "providers", "bridge_links")
-        sections = {field: [] for field in fields}
-        indices = {field: {} for field in fields}
-        frames = []
-        for frame in trace.get("frames", []):
-            compact = {key: value for key, value in frame.items() if key not in sections}
-            references = {}
-            for field in fields:
-                if field not in frame:
-                    continue
-                value = frame[field]
-                identity = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-                index = indices[field].get(identity)
-                if index is None:
-                    index = len(sections[field])
-                    indices[field][identity] = index
-                    sections[field].append(value)
-                references[field] = index
-            frames.append({**compact, "_refs": references})
-        result = {**trace, "frames": frames, "encoding": "shared-sections-v1", "sections": sections}
-        REPLAY_CACHE.update(signature=signature, trace=result)
+        cached = REPLAY_CACHE.get(cache_key)
+        if cached and cached.get("signature") == signature:
+            REPLAY_CACHE.move_to_end(cache_key)
+            return cached["trace"]
+    compact_gz = directory / ".replay_compact.json.gz"
+    if compact_gz.is_file() and compact_gz.stat().st_mtime_ns >= path.stat().st_mtime_ns:
+        result = json.loads(gzip.decompress(compact_gz.read_bytes()).decode("utf-8"))
+        with REPLAY_LOCK:
+            REPLAY_CACHE[cache_key] = {"signature": signature, "trace": result}
+            REPLAY_CACHE.move_to_end(cache_key)
         return result
+    if path.stat().st_size > 50_000_000:
+        trace = _sample_sqlite_frames(directory) or json.loads(path.read_text(encoding="utf-8"))
+    else:
+        trace = json.loads(path.read_text(encoding="utf-8"))
+    fields = ("nodes", "edges", "agents", "regions", "workflow", "traversal",
+              "pheromone", "pheromone_routes", "providers", "bridge_links")
+    sections = {field: [] for field in fields}
+    indices = {field: {} for field in fields}
+    frames = []
+    for frame in trace.get("frames", []):
+        compact = {key: value for key, value in frame.items() if key not in sections}
+        references = {}
+        for field in fields:
+            if field not in frame:
+                continue
+            value = frame[field]
+            identity = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            index = indices[field].get(identity)
+            if index is None:
+                index = len(sections[field])
+                indices[field][identity] = index
+                sections[field].append(value)
+            references[field] = index
+        frames.append({**compact, "_refs": references})
+    result = {**trace, "frames": frames, "encoding": "shared-sections-v1", "sections": sections}
+    if path.stat().st_size > 50_000_000:
+        try:
+            compact_gz.write_bytes(gzip.compress(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), compresslevel=3))
+        except OSError:
+            pass
+    with REPLAY_LOCK:
+        REPLAY_CACHE[cache_key] = {"signature": signature, "trace": result}
+        REPLAY_CACHE.move_to_end(cache_key)
+        while len(REPLAY_CACHE) > MAX_REPLAY_CACHE:
+            REPLAY_CACHE.popitem(last=False)
+    return result
 
 
 def campaign_directory(run_id: str) -> Path:
@@ -329,8 +406,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
-    server = ThreadingHTTPServer(("127.0.0.1", 8765), Handler)
-    print("Swarm Observatory: http://127.0.0.1:8765/visualizer/")
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    print(f"Swarm Observatory: http://127.0.0.1:{args.port}/visualizer/")
     server.serve_forever()
 
 

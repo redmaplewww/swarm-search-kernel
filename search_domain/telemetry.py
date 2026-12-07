@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
 
+from .epistemic import review_access_state
+
 
 def snapshot(coordinator: Any, ledger: Any, *, sources: Mapping[str, Any] | None = None,
              reviews: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -40,7 +42,7 @@ def snapshot(coordinator: Any, ledger: Any, *, sources: Mapping[str, Any] | None
                       "grammar_version": option.grammar_version, "evaluator_id": option.evaluator_id,
                       "content": review.get("rationale") or record.get("snippet", "待阅读原文"),
                       "query": record.get("query", ""), "action": " / ".join(option.actions),
-                      "evidence_level": review.get("evidence_level", "search_snippet"),
+                      "access_state": review_access_state(review) or "pending",
                       "review_decision": review.get("decision", "pending"),
                       "claims": review.get("claims", []), "work_id": review.get("work_id"),
                       "evidence_strength": ledger.observations[option.option_id].evidence_strength

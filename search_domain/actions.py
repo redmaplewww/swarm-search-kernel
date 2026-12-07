@@ -50,7 +50,7 @@ class ActionStore:
         self.db = sqlite3.connect(directory / "workflow.sqlite3", isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS actions (
@@ -140,6 +140,10 @@ class ActionStore:
         query = "SELECT seq,frame FROM events ORDER BY seq DESC"
         rows = list(self.db.execute(query + (" LIMIT ?" if limit else ""), (limit,) if limit else ()))
         return [{**json.loads(zlib.decompress(row["frame"])), "seq": row["seq"]} for row in reversed(rows)]
+
+    def iter_frames(self):
+        for row in self.db.execute("SELECT seq,frame FROM events ORDER BY seq ASC"):
+            yield {**json.loads(zlib.decompress(row["frame"])), "seq": row["seq"]}
 
     def counts(self):
         return dict(self.db.execute("SELECT status,COUNT(*) FROM actions GROUP BY status"))
